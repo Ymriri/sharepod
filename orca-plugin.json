@@ -1,0 +1,175 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "intranet-share",
+  "name": "Intranet Share",
+  "version": "0.5.0",
+  "description": "Offline intranet sharing for Orca: 1-click share full conversations (styled zero-CDN chat viewer), clipboard snippets, recent workspace docs, or terminal output into date-organized LAN URLs with SHA-256 deduplication.",
+  "author": {
+    "name": "Ymriri",
+    "url": "https://github.com/Ymriri"
+  },
+  "repository": "https://github.com/Ymriri/orca-intranet-share",
+  "homepage": "https://github.com/Ymriri/orca-intranet-share",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Intranet Share in Orca: offline styled conversation viewer with question navigation beside the Intranet Share sidebar panel."
+  },
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "intranet-share",
+        "title": "Intranet Share",
+        "icon": "link",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "intranet-share.openPanel",
+        "title": "Intranet Share: Open Share Panel",
+        "when": "global"
+      },
+      {
+        "id": "intranet-share.shareClipboard",
+        "title": "Intranet Share: Share Clipboard to Intranet",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "intranet-share.shareClipboard",
+        "key": "Mod+Shift+L",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "quick-share",
+        "text": "Intranet Share",
+        "icon": "link",
+        "tone": "neutral",
+        "tooltip": "Open Intranet Share panel (Cmd/Ctrl+Shift+L shares clipboard)",
+        "command": "intranet-share.openPanel"
+      }
+    ],
+    "settings": [
+      {
+        "key": "language",
+        "title": "Display Language",
+        "description": "Language for the sidebar panel, status bar, notifications, and rendered LAN pages. Defaults to Orca's UI language.",
+        "type": "string",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "en",
+          "zh"
+        ],
+        "enumLabels": [
+          "Follow Orca's language",
+          "English",
+          "中文"
+        ]
+      },
+      {
+        "key": "mode",
+        "title": "Share Target Mode",
+        "description": "Use the plugin's built-in LAN HTTP server (zero external setup) or push to any external intranet HTTP PUT URL.",
+        "type": "string",
+        "default": "builtin-lan",
+        "enum": [
+          "builtin-lan",
+          "http-put"
+        ],
+        "enumLabels": [
+          "Built-in LAN Server (standalone)",
+          "External HTTP PUT Server"
+        ]
+      },
+      {
+        "key": "folderGranularity",
+        "title": "Default Time Folder Format",
+        "description": "Automatically group shares into date folders (e.g. 2026-12-12/ or 2026-12-12-17/).",
+        "type": "string",
+        "default": "day",
+        "enum": [
+          "day",
+          "hour"
+        ],
+        "enumLabels": [
+          "By Day (YYYY-MM-DD)",
+          "By Hour (YYYY-MM-DD-HH)"
+        ]
+      },
+      {
+        "key": "allowDirectoryBrowse",
+        "title": "Allow Directory Listing (/, /d/<date>/)",
+        "description": "Off by default for privacy: visitors can only open exact shared links and cannot browse root or date directory indexes (403 Forbidden).",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "port",
+        "title": "Built-in LAN Server Port",
+        "description": "TCP port listened on 0.0.0.0 when running in Built-in LAN Server mode.",
+        "type": "integer",
+        "default": 17890,
+        "minimum": 0,
+        "maximum": 65535
+      },
+      {
+        "key": "advertisedHost",
+        "title": "Advertised LAN IP / Hostname",
+        "description": "Optional override for the host in generated LAN links. Leave blank to auto-detect your machine's IPv4 LAN address.",
+        "type": "string",
+        "default": "",
+        "placeholder": "e.g. 192.168.1.25"
+      },
+      {
+        "key": "putUrlTemplate",
+        "title": "External HTTP PUT URL Template",
+        "description": "Used in External HTTP PUT mode. Placeholders: {group} (defaults to date folder), {filename}, {id}.",
+        "type": "string",
+        "default": "",
+        "placeholder": "http://192.168.1.10/share/{group}/{filename}"
+      },
+      {
+        "key": "viewUrlTemplate",
+        "title": "External View URL Template (Optional)",
+        "description": "Optional browser URL template for External HTTP PUT mode. If blank, reads view_url/url from JSON response or uses the PUT URL.",
+        "type": "string",
+        "default": "",
+        "placeholder": "http://192.168.1.10/view/{group}/{filename}"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "terminal:read"
+    }
+  ]
+}
