@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "intranet-share",
   "name": "Intranet Share",
-  "version": "0.5.0",
-  "description": "Offline intranet sharing for Orca: 1-click share full conversations (styled zero-CDN chat viewer), clipboard snippets, recent workspace docs, or terminal output into date-organized LAN URLs with SHA-256 deduplication.",
+  "version": "0.6.0",
+  "description": "Offline intranet sharing for Orca: 1-click share full conversations, open Markdown/HTML docs (local, SSH, or paired shared hosts), clipboard snippets, or terminal output into date-organized LAN URLs with SHA-256 deduplication.",
   "author": {
     "name": "Ymriri",
     "url": "https://github.com/Ymriri"
@@ -31,6 +31,22 @@
         "icon": "link",
         "entry": "src/panel.tsx",
         "ui": "components"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "intranet-share-doc",
+        "title": "Intranet Share",
+        "extensions": [
+          ".md",
+          ".markdown",
+          ".html",
+          ".htm"
+        ],
+        "entry": "src/doc-share-editor.ts",
+        "priority": "option",
+        "contentKind": "text",
+        "frame": "any"
       }
     ],
     "commands": [

@@ -6,10 +6,25 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import type { OrcaWorkerApi } from 'orca/worker'
+import {
+  buildCleanOrcaEnv,
+  buildSessionProbeOrder,
+  buildSshFindDocsCommand,
+  buildSshReadFileCommand,
+  findHostById,
+  isLocalSessionExecution,
+  mergeDiscoveredHosts,
+  parseSshFindDocsOutput,
+  parseWorkspaceHostId,
+  sanitizeEnvironmentSelector,
+  sanitizeSshTarget,
+  sanitizeTerminalId
+} from './hosts'
 import { resolveLocale, t, type LanguageSetting, type UiLocale } from './i18n'
 import type {
   ChatSessionItem,
   ChatTurn,
+  HostInfo,
   LiveTerminalItem,
   RecentFileItem,
   ShareFormat,
@@ -39,6 +54,31 @@ interface WorkerConfig {
   token: string
 }
 
+interface WorkspaceContextSnapshot {
+  workspaceName: string
+  workspacePath: string
+  activeHost?: HostInfo
+  hosts: HostInfo[]
+  chats: ChatSessionItem[]
+  recentFiles: RecentFileItem[]
+  terminals: LiveTerminalItem[]
+}
+
+export interface SshExecResult {
+  ok: boolean
+  code: number | null
+  stdout: string
+  stderr: string
+}
+
+export interface WorkerRuntimeOverrides {
+  runOrcaJson?: (
+    args: string[],
+    opts?: { environmentId?: string; timeout?: number }
+  ) => Promise<Record<string, unknown> | null>
+  runSshCommand?: (sshTarget: string, remoteCommand: string, timeoutMs?: number) => Promise<SshExecResult>
+}
+
 const PLUGIN_ID = 'intranet-share'
 const STORAGE_ITEMS = 'shares.v1'
 const STORAGE_HOST_LOCALE = 'ui.locale'
@@ -46,10 +86,21 @@ const SECRET_TOKEN = 'authToken'
 const MAX_ITEMS = 100
 const MAX_FILE_MB = 10
 const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
+const SSH_NEGATIVE_CACHE_MS = 30_000
+const PAIRED_NEGATIVE_CACHE_MS = 30_000
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.orca', '.next', '.venv', '__pycache__', 'target'])
 
 let activeServer: http.Server | null = null
 let activePort = 0
+let runtimeOverrides: WorkerRuntimeOverrides | null = null
+const sshNegativeCache = new Map<string, number>()
+const pairedNegativeCache = new Map<string, number>()
+
+export function setWorkerRuntimeOverrides(overrides: WorkerRuntimeOverrides | null): void {
+  runtimeOverrides = overrides
+  sshNegativeCache.clear()
+  pairedNegativeCache.clear()
+}
 
 function contentSha256(content: string): string {
   const normalized = String(content || '').replace(/\r\n/g, '\n').trim()
@@ -259,7 +310,8 @@ async function scanRecentFiles(rootDir: string, limit = 10): Promise<RecentFileI
             relPath: path.relative(rootDir, full).replace(/\\/g, '/'),
             absPath: full,
             name: ent.name,
-            updatedAt: st.mtimeMs
+            updatedAt: st.mtimeMs,
+            hostId: 'local'
           })
         } catch {
           // Ignore unreadable files
@@ -294,12 +346,31 @@ export function findOrcaCli(): string {
   return 'orca'
 }
 
-function runOrcaJsonAsync(args: string[], timeout = 5000): Promise<Record<string, unknown> | null> {
+function runOrcaJsonAsync(
+  args: string[],
+  opts: { environmentId?: string; timeout?: number } = {}
+): Promise<Record<string, unknown> | null> {
+  if (runtimeOverrides?.runOrcaJson) {
+    return runtimeOverrides.runOrcaJson(args, opts)
+  }
+  const timeout = opts.timeout ?? 5000
+  const finalArgs = [...args]
+  if (opts.environmentId) {
+    const cleanEnv = sanitizeEnvironmentSelector(opts.environmentId)
+    if (!cleanEnv) return Promise.resolve(null)
+    finalArgs.push('--environment', cleanEnv)
+  }
+  finalArgs.push('--json')
   return new Promise((resolve) => {
     execFile(
       findOrcaCli(),
-      [...args, '--json'],
-      { encoding: 'utf8', timeout, maxBuffer: 20 * 1024 * 1024 },
+      finalArgs,
+      {
+        encoding: 'utf8',
+        timeout,
+        maxBuffer: 20 * 1024 * 1024,
+        env: buildCleanOrcaEnv()
+      },
       (err, stdout) => {
         if (err || !stdout) {
           resolve(null)
@@ -314,6 +385,69 @@ function runOrcaJsonAsync(args: string[], timeout = 5000): Promise<Record<string
       }
     )
   })
+}
+
+function runSshCommandAsync(
+  sshTarget: string,
+  remoteCommand: string,
+  timeoutMs = 5000
+): Promise<SshExecResult> {
+  if (runtimeOverrides?.runSshCommand) {
+    return runtimeOverrides.runSshCommand(sshTarget, remoteCommand, timeoutMs)
+  }
+  const cleanTarget = sanitizeSshTarget(sshTarget)
+  if (!cleanTarget) {
+    return Promise.resolve({ ok: false, code: -1, stdout: '', stderr: 'Invalid SSH host target' })
+  }
+  return new Promise((resolve) => {
+    execFile(
+      'ssh',
+      ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3', '-T', '--', cleanTarget, remoteCommand],
+      { encoding: 'utf8', timeout: timeoutMs, maxBuffer: MAX_FILE_BYTES + 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const errCode =
+          err && typeof (err as { code?: unknown }).code === 'number'
+            ? ((err as { code: number }).code)
+            : err
+              ? 1
+              : 0
+        resolve({
+          ok: !err,
+          code: errCode,
+          stdout: stdout || '',
+          stderr: stderr || (err ? err.message : '')
+        })
+      }
+    )
+  })
+}
+
+async function scanRemoteSshRecentFiles(
+  host: HostInfo,
+  rootDir: string,
+  limit = 10
+): Promise<RecentFileItem[]> {
+  if (!rootDir || host.connected === false) return []
+  const sshTarget = sanitizeSshTarget(host.name)
+  if (!sshTarget) return []
+  const cacheKey = `${sshTarget}::${rootDir}`
+  const failedAt = sshNegativeCache.get(cacheKey)
+  if (failedAt && Date.now() - failedAt < SSH_NEGATIVE_CACHE_MS) {
+    return []
+  }
+  let cmd: string
+  try {
+    cmd = buildSshFindDocsCommand(rootDir, limit)
+  } catch {
+    return []
+  }
+  const res = await runSshCommandAsync(sshTarget, cmd, 3000)
+  if (!res.ok) {
+    sshNegativeCache.set(cacheKey, Date.now())
+    return []
+  }
+  sshNegativeCache.delete(cacheKey)
+  return parseSshFindDocsOutput(res.stdout, rootDir, host, sshTarget, limit)
 }
 
 export function pickInstalledPluginKey(
@@ -332,40 +466,68 @@ export function pickInstalledPluginKey(
   )?.pluginKey
 }
 
-async function listWorkspaceChats(workspacePath?: string): Promise<ChatSessionItem[]> {
-  // Always call `orca agent list` WITHOUT `--worktree active` because the plugin worker's cwd is not the user's workspace
-  const parsed = await runOrcaJsonAsync(['agent', 'list'])
-  const rawAgents = (parsed?.result as { agents?: Array<Record<string, unknown>> } | undefined)?.agents
-  if (!Array.isArray(rawAgents)) return []
-  const normWs = (workspacePath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-  const sorted = rawAgents
+function extractOmittedHostIds(parsed: Record<string, unknown> | null): string[] {
+  const hostScope = (parsed?.result as { hostScope?: { omittedHostIds?: unknown } } | undefined)?.hostScope
+  if (!Array.isArray(hostScope?.omittedHostIds)) return []
+  return hostScope.omittedHostIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+}
+
+function mapRawAgentsForEnvironment(opts: {
+  rawAgents: Array<Record<string, unknown>>
+  environmentId: string
+  hosts: HostInfo[]
+  pairedHost?: HostInfo
+  activeHost: HostInfo
+  workspacePath: string
+  workspaceName: string
+}): Array<ChatSessionItem & { _match: number }> {
+  const normWs = (opts.workspacePath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const normWsName = (opts.workspaceName || '').trim().toLowerCase()
+  const isPaired = opts.environmentId !== 'local'
+
+  return opts.rawAgents
     .filter((a) => typeof a.orcaSessionId === 'string' && a.orcaSessionId.trim().length > 0)
     .map((a) => {
       const wt = String(a.worktreeId || '').replace(/\\/g, '/').toLowerCase()
-      const matchesWs = Boolean(normWs && wt.includes(normWs))
+      const wsLabel = String(a.workspace || '')
+      let itemHostId: string
+      let itemHostName: string
+
+      if (isPaired && opts.pairedHost) {
+        itemHostId = opts.pairedHost.hostId
+        const rawInnerHost = typeof a.hostId === 'string' ? a.hostId : 'local'
+        const innerParsed = parseWorkspaceHostId(rawInnerHost)
+        itemHostName =
+          innerParsed.kind === 'ssh' && innerParsed.sshTargetId
+            ? `${opts.pairedHost.name} / ${innerParsed.sshTargetId}`
+            : opts.pairedHost.name
+      } else {
+        const agentHost = findHostById(opts.hosts, typeof a.hostId === 'string' ? a.hostId : 'local')
+        itemHostId = agentHost.hostId
+        itemHostName = agentHost.name
+      }
+
+      const sameHost = itemHostId === opts.activeHost.hostId
+      const matchesWs =
+        sameHost &&
+        Boolean((normWs && wt.includes(normWs)) || (normWsName && wsLabel.trim().toLowerCase() === normWsName))
+      const matchScore = matchesWs ? 2 : sameHost ? 1 : 0
+
       return {
         sessionId: String(a.orcaSessionId),
         ...(typeof a.paneKey === 'string' ? { paneKey: a.paneKey } : {}),
-        workspace: String(a.workspace || ''),
+        workspace: wsLabel,
         title: String(a.title || a.agent || a.orcaSessionId).slice(0, 80),
         agent: String(a.agent || 'agent'),
         kind: String(a.kind || 'chat'),
         state: String(a.state || 'done'),
         updatedAt: typeof a.updatedAt === 'number' ? a.updatedAt : Date.now(),
-        _match: matchesWs ? 1 : 0
+        hostId: itemHostId,
+        hostName: itemHostName,
+        ...(isPaired ? { environmentId: opts.environmentId } : {}),
+        _match: matchScore
       }
     })
-    .sort((a, b) => b._match - a._match || b.updatedAt - a.updatedAt)
-
-  const seen = new Set<string>()
-  const deduped: ChatSessionItem[] = []
-  for (const { _match: _m, ...rest } of sorted) {
-    if (seen.has(rest.sessionId)) continue
-    seen.add(rest.sessionId)
-    deduped.push(rest)
-    if (deduped.length >= 20) break
-  }
-  return deduped
 }
 
 function getOrcaAppDataDirs(): string[] {
@@ -554,12 +716,21 @@ export function formatConversationTurnsMarkdown(opts: {
   sessionId: string
   turns: ChatTurn[]
   locale?: UiLocale
+  hostName?: string
 }): string {
   const locale: UiLocale = opts.locale ?? 'en'
+  const metaBase = t(locale, 'worker.md.chatMeta', {
+    agent: opts.agent,
+    sessionId: opts.sessionId,
+    count: opts.turns.length
+  })
+  const metaLine = opts.hostName
+    ? `${metaBase} · ${t(locale, 'worker.md.chatHostMeta', { host: opts.hostName })}`
+    : metaBase
   const header = [
     `# ${t(locale, 'worker.md.chatTitle', { title: opts.title })}`,
     '',
-    `> ${t(locale, 'worker.md.chatMeta', { agent: opts.agent, sessionId: opts.sessionId, count: opts.turns.length })}`,
+    `> ${metaLine}`,
     '',
     '---',
     ''
@@ -581,47 +752,243 @@ export function formatConversationMarkdown(opts: {
   sessionId: string
   entries: Array<Record<string, unknown>>
   locale?: UiLocale
+  hostName?: string
 }): string {
   return formatConversationTurnsMarkdown({
     title: opts.title,
     agent: opts.agent,
     sessionId: opts.sessionId,
     turns: extractConversationTurns(opts.entries),
-    locale: opts.locale
+    locale: opts.locale,
+    hostName: opts.hostName
   })
 }
 
-async function getWorkspaceContextInfo(orca: OrcaWorkerApi): Promise<{
-  workspaceName: string
+async function discoverHostSnapshot(orca: OrcaWorkerApi): Promise<{
+  ctx: { workspaceId?: string; branch: string; displayName: string; terminals: Array<{ id: string; title?: string }> } | null
+  workspaces: Array<{ id: string; name: string; path: string; hostId: string | null }>
+  hosts: HostInfo[]
+  activeHost: HostInfo
   workspacePath: string
-  chats: ChatSessionItem[]
-  recentFiles: RecentFileItem[]
-  terminals: LiveTerminalItem[]
+  localAgentsParsed: Record<string, unknown> | null
 }> {
+  const ctx = await orca.host.call('workspace.readContext').catch(() => null)
+  const listed = await orca.host.call('workspace.list').catch(() => ({ workspaces: [], truncated: false }))
+  const workspaces = Array.isArray(listed?.workspaces) ? listed.workspaces : []
+
+  // Avoid hitting the real machine CLI during isolated mock-host tests/checks when no workspace exists
+  if (!ctx && workspaces.length === 0 && !runtimeOverrides) {
+    return {
+      ctx: null,
+      workspaces: [],
+      hosts: [],
+      activeHost: { hostId: 'local', kind: 'local', name: 'local', connected: true },
+      workspacePath: '',
+      localAgentsParsed: null
+    }
+  }
+
+  const [hostListParsed, envListParsed, localAgentsParsed] = await Promise.all([
+    runOrcaJsonAsync(['host', 'list'], { timeout: 4000 }),
+    runOrcaJsonAsync(['environment', 'list'], { timeout: 4000 }),
+    runOrcaJsonAsync(['agent', 'list'], { environmentId: 'local', timeout: 5000 })
+  ])
+
+  const hostListRows = Array.isArray((hostListParsed?.result as { hosts?: unknown } | undefined)?.hosts)
+    ? ((hostListParsed?.result as { hosts: Array<Record<string, unknown>> }).hosts)
+    : []
+  const environmentRows = Array.isArray((envListParsed?.result as { environments?: unknown } | undefined)?.environments)
+    ? ((envListParsed?.result as { environments: Array<Record<string, unknown>> }).environments)
+    : []
+  const omittedHostIds = extractOmittedHostIds(localAgentsParsed)
+
+  const hosts = mergeDiscoveredHosts({
+    hostListRows,
+    environmentRows,
+    workspaceRows: workspaces,
+    omittedHostIds
+  })
+
+  const activeWs = ctx?.workspaceId ? workspaces.find((w) => w.id === ctx.workspaceId) : undefined
+  const activeHost = findHostById(hosts, activeWs?.hostId ?? 'local')
+  const workspacePath = activeWs?.path || ''
+
+  return { ctx, workspaces, hosts, activeHost, workspacePath, localAgentsParsed }
+}
+
+async function getWorkspaceContextInfo(orca: OrcaWorkerApi): Promise<WorkspaceContextSnapshot> {
   try {
-    const ctx = await orca.host.call('workspace.readContext')
-    if (!ctx) return { workspaceName: '', workspacePath: '', chats: [], recentFiles: [], terminals: [] }
-    const terminals: LiveTerminalItem[] = (ctx.terminals || []).map((term) => ({
-      id: term.id,
-      title: term.title || term.id
-    }))
-    let workspacePath = ''
-    if (ctx.workspaceId) {
-      try {
-        const listed = await orca.host.call('workspace.list')
-        const found = listed.workspaces.find((w) => w.id === ctx.workspaceId)
-        if (found?.path) workspacePath = found.path
-      } catch {
-        // Ignore if workspace.list unavailable
+    const { ctx, workspaces, hosts, activeHost, workspacePath, localAgentsParsed } = await discoverHostSnapshot(orca)
+    if (!ctx && workspaces.length === 0 && !runtimeOverrides) {
+      return { workspaceName: '', workspacePath: '', hosts: [], chats: [], recentFiles: [], terminals: [] }
+    }
+
+    const workspaceName = ctx?.displayName || ''
+    const now = Date.now()
+    const pairedHosts = hosts.filter((h) => {
+      if (h.kind !== 'environment' || !h.environmentId) return false
+      if (h.connected === false) return false
+      if (h.connected === true) {
+        pairedNegativeCache.delete(h.environmentId)
+        return true
+      }
+      const failedAt = pairedNegativeCache.get(h.environmentId)
+      return !(failedAt && now - failedAt < PAIRED_NEGATIVE_CACHE_MS)
+    })
+
+    // Query recent docs for active workspace (local fs OR safe SSH, NEVER local fs for remote paths!)
+    const recentFilesPromise: Promise<RecentFileItem[]> = !workspacePath
+      ? Promise.resolve([])
+      : activeHost.kind === 'local'
+        ? scanRecentFiles(workspacePath, 10)
+        : activeHost.kind === 'ssh'
+          ? scanRemoteSshRecentFiles(activeHost, workspacePath, 10)
+          : Promise.resolve([])
+
+    // Query agents & live terminals from every paired server in parallel (bounded timeout, non-blocking)
+    const pairedResultsPromise = Promise.allSettled(
+      pairedHosts.map(async (pairedHost) => {
+        const envId = pairedHost.environmentId!
+        const [agentsRes, termsRes] = await Promise.all([
+          runOrcaJsonAsync(['agent', 'list'], { environmentId: envId, timeout: 4500 }),
+          runOrcaJsonAsync(['terminal', 'list'], { environmentId: envId, timeout: 4000 })
+        ])
+        return { pairedHost, envId, agentsRes, termsRes }
+      })
+    )
+
+    const [recentFiles, pairedSettled] = await Promise.all([recentFilesPromise, pairedResultsPromise])
+
+    // Collect chats from local runtime (+ local SSH targets) and every paired server
+    const allChatCandidates: Array<ChatSessionItem & { _match: number }> = []
+    const localRawAgents = (localAgentsParsed?.result as { agents?: Array<Record<string, unknown>> } | undefined)?.agents
+    if (Array.isArray(localRawAgents)) {
+      allChatCandidates.push(
+        ...mapRawAgentsForEnvironment({
+          rawAgents: localRawAgents,
+          environmentId: 'local',
+          hosts,
+          activeHost,
+          workspacePath,
+          workspaceName
+        })
+      )
+    }
+
+    // Collect terminals: start with focused workspace terminals (tagged with activeHost)
+    const terminals: LiveTerminalItem[] = []
+    const seenTermKeys = new Set<string>()
+    for (const term of ctx?.terminals || []) {
+      const envKey = activeHost.kind === 'environment' && activeHost.environmentId ? activeHost.environmentId : 'local'
+      const dedupeKey = `${envKey}:${term.id}`
+      if (seenTermKeys.has(dedupeKey)) continue
+      seenTermKeys.add(dedupeKey)
+      terminals.push({
+        id: term.id,
+        title: term.title || term.id,
+        hostId: activeHost.hostId,
+        ...(activeHost.kind !== 'local' ? { hostName: activeHost.name } : {}),
+        ...(activeHost.kind === 'environment' && activeHost.environmentId
+          ? { environmentId: activeHost.environmentId }
+          : {}),
+        ...(workspaceName ? { workspace: workspaceName } : {})
+      })
+    }
+
+    const updatedHosts = hosts.map((h) => ({ ...h }))
+    const normActivePath = workspacePath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+
+    for (const entry of pairedSettled) {
+      if (entry.status !== 'fulfilled') continue
+      const { pairedHost, envId, agentsRes, termsRes } = entry.value
+      const hostIdx = updatedHosts.findIndex((h) => h.hostId === pairedHost.hostId)
+      const reachable = Boolean(agentsRes || termsRes)
+      if (reachable) {
+        pairedNegativeCache.delete(envId)
+      } else {
+        pairedNegativeCache.set(envId, Date.now())
+      }
+      if (hostIdx >= 0 && updatedHosts[hostIdx].connected === undefined) {
+        updatedHosts[hostIdx].connected = reachable
+      }
+
+      const rawAgents = (agentsRes?.result as { agents?: Array<Record<string, unknown>> } | undefined)?.agents
+      if (Array.isArray(rawAgents)) {
+        allChatCandidates.push(
+          ...mapRawAgentsForEnvironment({
+            rawAgents,
+            environmentId: envId,
+            hosts: updatedHosts,
+            pairedHost,
+            activeHost,
+            workspacePath,
+            workspaceName
+          })
+        )
+      }
+
+      const rawTerms = (termsRes?.result as { terminals?: Array<Record<string, unknown>> } | undefined)?.terminals
+      if (Array.isArray(rawTerms)) {
+        const mappedTerms = rawTerms
+          .filter((rt) => typeof rt.handle === 'string' && rt.handle.trim().length > 0)
+          .map((rt) => {
+            const handle = String(rt.handle)
+            const wtPath = typeof rt.worktreePath === 'string' ? rt.worktreePath : ''
+            const wtNorm = wtPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+            const matchesActive = activeHost.hostId === pairedHost.hostId && Boolean(normActivePath && wtNorm === normActivePath)
+            const wsLabel = wtPath ? path.posix.basename(wtPath.replace(/\\/g, '/')) : ''
+            return {
+              id: handle,
+              title: String(rt.title || handle),
+              hostId: pairedHost.hostId,
+              hostName: pairedHost.name,
+              environmentId: envId,
+              ...(wsLabel ? { workspace: wsLabel } : {}),
+              _score: matchesActive ? 1 : 0
+            }
+          })
+          .sort((a, b) => b._score - a._score)
+
+        for (const { _score: _s, ...termItem } of mappedTerms) {
+          const dedupeKey = `${envId}:${termItem.id}`
+          if (seenTermKeys.has(dedupeKey)) continue
+          seenTermKeys.add(dedupeKey)
+          terminals.push(termItem)
+          if (terminals.length >= 30) break
+        }
       }
     }
-    const [recentFiles, chats] = await Promise.all([
-      workspacePath ? scanRecentFiles(workspacePath, 10) : Promise.resolve([]),
-      ctx.workspaceId || workspacePath ? listWorkspaceChats(workspacePath) : Promise.resolve([])
-    ])
-    return { workspaceName: ctx.displayName || '', workspacePath, chats, recentFiles, terminals }
+
+    // Sort chats: active workspace first -> active host -> other hosts, then newest first
+    allChatCandidates.sort((a, b) => b._match - a._match || b.updatedAt - a.updatedAt)
+
+    // Fair per-host cap (20 per host, 60 total) so remote hosts are never crowded out by local chats
+    const seenChatKeys = new Set<string>()
+    const countPerHost = new Map<string, number>()
+    const chats: ChatSessionItem[] = []
+    for (const { _match: _m, ...chat } of allChatCandidates) {
+      const dedupeKey = `${chat.environmentId || 'local'}:${chat.sessionId}`
+      if (seenChatKeys.has(dedupeKey)) continue
+      const hostKey = chat.hostId || 'local'
+      const hostCount = countPerHost.get(hostKey) || 0
+      if (hostCount >= 20) continue
+      seenChatKeys.add(dedupeKey)
+      countPerHost.set(hostKey, hostCount + 1)
+      chats.push(chat)
+      if (chats.length >= 60) break
+    }
+
+    return {
+      workspaceName,
+      workspacePath,
+      activeHost,
+      hosts: updatedHosts,
+      chats,
+      recentFiles,
+      terminals
+    }
   } catch {
-    return { workspaceName: '', workspacePath: '', chats: [], recentFiles: [], terminals: [] }
+    return { workspaceName: '', workspacePath: '', hosts: [], chats: [], recentFiles: [], terminals: [] }
   }
 }
 
@@ -638,6 +1005,7 @@ async function stopLanServer(): Promise<void> {
 export default function activate(orca: OrcaWorkerApi): void {
   let hostLocale = ''
   let cachedPluginKey = ''
+  let cachedWs: WorkspaceContextSnapshot | null = null
 
   async function readConfig(): Promise<WorkerConfig> {
     return loadConfig(orca, hostLocale)
@@ -765,7 +1133,8 @@ export default function activate(orca: OrcaWorkerApi): void {
                   sessionId: item.chatMeta?.sessionId || item.id,
                   turns: item.turns,
                   createdAt: item.createdAt,
-                  locale: cfg.locale
+                  locale: cfg.locale,
+                  ...(item.chatMeta?.hostName ? { hostName: item.chatMeta.hostName } : {})
                 })
               )
             } else if (item.format === 'html') {
@@ -818,10 +1187,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     return activePort
   }
 
-  async function buildState(): Promise<ShareState> {
+  async function buildState(opts: { refreshWorkspace?: boolean } = {}): Promise<ShareState> {
     const cfg = await readConfig()
     const items = await loadStoredItems(orca)
-    const ws = await getWorkspaceContextInfo(orca)
+    const ws = opts.refreshWorkspace !== false || !cachedWs ? await getWorkspaceContextInfo(orca) : cachedWs
+    cachedWs = ws
     const host = cfg.advertisedHost || detectLanIp()
     const serverUrl = activeServer ? `http://${host}:${activePort}` : `http://${host}:${cfg.port}`
     return {
@@ -834,6 +1204,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       allowDirectoryBrowse: cfg.allowDirectoryBrowse,
       defaultFolder: formatTimeFolder(cfg.folderGranularity),
       workspaceName: ws.workspaceName,
+      ...(ws.activeHost ? { activeHost: ws.activeHost } : {}),
+      hosts: ws.hosts,
       chats: ws.chats,
       recentFiles: ws.recentFiles,
       terminals: ws.terminals,
@@ -859,8 +1231,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function notifyUpdated(): Promise<ShareState> {
-    const st = await buildState()
+  async function notifyUpdated(opts: { refreshWorkspace?: boolean } = { refreshWorkspace: false }): Promise<ShareState> {
+    const st = await buildState(opts)
     orca.panels.post('share.updated', st)
     await syncStatusBar(st)
     return st
@@ -874,7 +1246,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     copyUrl?: boolean
     sourceKind?: 'snippet' | 'file' | 'terminal' | 'chat'
     turns?: ChatTurn[]
-    chatMeta?: { title: string; agent: string; sessionId: string; messageCount: number }
+    chatMeta?: { title: string; agent: string; sessionId: string; messageCount: number; hostName?: string }
   }): Promise<ShareResult> {
     const cfg = await readConfig()
     const content = opts.content || ''
@@ -1057,11 +1429,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true, item: publicItem, copied, deduplicated: false }
   }
 
-  async function resolveFilePath(inputPath: string): Promise<string> {
+  async function resolveLocalFilePath(inputPath: string): Promise<string> {
     const trimmed = inputPath.trim()
     if (path.isAbsolute(trimmed)) return trimmed
-    const ws = await getWorkspaceContextInfo(orca)
-    return ws.workspacePath ? path.resolve(ws.workspacePath, trimmed) : path.resolve(trimmed)
+    const ws = cachedWs || (await getWorkspaceContextInfo(orca))
+    if (ws.activeHost?.kind === 'local' && ws.workspacePath) {
+      return path.resolve(ws.workspacePath, trimmed)
+    }
+    return path.resolve(trimmed)
   }
 
   void (async () => {
@@ -1079,13 +1454,17 @@ export default function activate(orca: OrcaWorkerApi): void {
           // Ignore if port busy during startup
         }
       }
-      await syncStatusBar(await buildState())
+      await syncStatusBar(await buildState({ refreshWorkspace: false }))
     } catch {
       // Ignore startup errors in mock hosts
     }
   })()
 
   orca.panels.handle('share.state', async (input?: ShareStateInput) => {
+    if (input?.forceRefresh) {
+      sshNegativeCache.clear()
+      pairedNegativeCache.clear()
+    }
     const nextLocale = typeof input?.locale === 'string' ? input.locale.trim() : ''
     const localeChanged = Boolean(nextLocale && nextLocale !== hostLocale)
     if (nextLocale) {
@@ -1106,17 +1485,107 @@ export default function activate(orca: OrcaWorkerApi): void {
         // Handled cleanly
       }
     }
-    const st = await buildState()
+    const st = await buildState({ refreshWorkspace: true })
     if (localeChanged || serverStarted) await syncStatusBar(st)
     return st
   })
 
-  orca.panels.handle('share.text', async (input) => publishContent(input))
+  orca.panels.handle('share.text', async (input) =>
+    publishContent({
+      content: input.content,
+      group: input.group,
+      filename: input.filename,
+      format: input.format,
+      copyUrl: input.copyUrl,
+      sourceKind: input.sourceKind === 'file' ? 'file' : 'snippet'
+    })
+  )
 
   orca.panels.handle('share.file', async (input) => {
     const cfg = await readConfig()
+    const rawPath = String(input.filePath || '').trim()
+    if (!rawPath) {
+      return { ok: false, error: t(cfg.locale, 'worker.error.emptyContent') }
+    }
+
+    let effectiveHostId = input.hostId
+    let effectiveSshHost = input.sshHost
+
+    // Resolve active workspace host BEFORE touching local disk when a relative path is given without an explicit host
+    if (!path.isAbsolute(rawPath) && !effectiveHostId && !effectiveSshHost) {
+      const ws = cachedWs || (await getWorkspaceContextInfo(orca))
+      cachedWs = ws
+      if (ws.activeHost?.kind === 'environment') {
+        return { ok: false, error: t(cfg.locale, 'worker.error.remoteDocUseEditor') }
+      }
+      if (ws.activeHost?.kind === 'ssh') {
+        effectiveHostId = ws.activeHost.hostId
+        effectiveSshHost = sanitizeSshTarget(ws.activeHost.name) || undefined
+      }
+    }
+
+    const parsedInputHost = effectiveHostId ? parseWorkspaceHostId(effectiveHostId) : undefined
+
+    // Paired remote Orca server file cannot be read from local disk; guide user to the in-document Intranet Share view
+    if (parsedInputHost?.kind === 'environment') {
+      return { ok: false, error: t(cfg.locale, 'worker.error.remoteDocUseEditor') }
+    }
+
+    // Remote SSH host file read
+    if (effectiveSshHost || parsedInputHost?.kind === 'ssh') {
+      let sshTarget = sanitizeSshTarget(effectiveSshHost)
+      if (!sshTarget && parsedInputHost?.sshTargetId) {
+        const snap = cachedWs || (await getWorkspaceContextInfo(orca))
+        const matchHost = findHostById(snap.hosts, parsedInputHost.hostId)
+        sshTarget = sanitizeSshTarget(matchHost.name)
+      }
+      if (!sshTarget) {
+        return {
+          ok: false,
+          error: t(cfg.locale, 'worker.error.sshReadFailed', {
+            host: effectiveSshHost || effectiveHostId || 'ssh',
+            error: 'Invalid or unknown SSH target'
+          })
+        }
+      }
+      let remotePath = rawPath
+      if (!remotePath.startsWith('/') && cachedWs?.activeHost?.kind === 'ssh' && cachedWs.workspacePath) {
+        remotePath = path.posix.join(cachedWs.workspacePath, remotePath)
+      }
+      let cmd: string
+      try {
+        cmd = buildSshReadFileCommand(remotePath, MAX_FILE_BYTES)
+      } catch (err) {
+        return {
+          ok: false,
+          error: t(cfg.locale, 'worker.error.sshReadFailed', { host: sshTarget, error: String(err) })
+        }
+      }
+      const sshRes = await runSshCommandAsync(sshTarget, cmd, 10_000)
+      if (sshRes.code === 3) {
+        return { ok: false, error: t(cfg.locale, 'worker.error.fileTooLarge', { maxMb: MAX_FILE_MB }) }
+      }
+      if (!sshRes.ok) {
+        return {
+          ok: false,
+          error: t(cfg.locale, 'worker.error.sshReadFailed', {
+            host: sshTarget,
+            error: sshRes.stderr.trim() || `exit ${sshRes.code ?? 'unknown'}`
+          })
+        }
+      }
+      return publishContent({
+        content: sshRes.stdout,
+        group: input.group,
+        filename: path.posix.basename(remotePath),
+        format: detectFormatFromPath(remotePath),
+        copyUrl: input.copyUrl,
+        sourceKind: 'file'
+      })
+    }
+
     try {
-      const resolved = await resolveFilePath(input.filePath)
+      const resolved = await resolveLocalFilePath(rawPath)
       const st = await fs.stat(resolved)
       if (st.size > MAX_FILE_BYTES) {
         return { ok: false, error: t(cfg.locale, 'worker.error.fileTooLarge', { maxMb: MAX_FILE_MB }) }
@@ -1139,8 +1608,53 @@ export default function activate(orca: OrcaWorkerApi): void {
     const cfg = await readConfig()
     try {
       const maxLines = Math.min(2000, Math.max(20, input.maxLines || 300))
-      const res = await orca.host.call('terminal.read', { terminalId: input.terminalId, maxLines })
-      const text = (res.lines || []).join('\n').trim()
+      const cleanTerminalId = sanitizeTerminalId(input.terminalId)
+      if (!cleanTerminalId) {
+        return { ok: false, error: t(cfg.locale, 'worker.error.readTerminalFailed', { error: 'Invalid terminal id' }) }
+      }
+      const explicitEnv = sanitizeEnvironmentSelector(input.environmentId)
+      let lines: string[] | null = null
+
+      const readViaCli = async (envId: string): Promise<string[] | null> => {
+        const parsed = await runOrcaJsonAsync(
+          ['terminal', 'read', '--terminal', cleanTerminalId, '--limit', String(maxLines)],
+          { environmentId: envId, timeout: 8000 }
+        )
+        const tail = (parsed?.result as { terminal?: { tail?: unknown } } | undefined)?.terminal?.tail
+        return Array.isArray(tail) ? tail.map((l) => String(l)) : null
+      }
+
+      if (explicitEnv && explicitEnv !== 'local') {
+        lines = await readViaCli(explicitEnv)
+        if (!lines) {
+          try {
+            const res = await orca.host.call('terminal.read', { terminalId: cleanTerminalId, maxLines })
+            lines = res.lines || []
+          } catch {
+            // Fall through
+          }
+        }
+      } else {
+        try {
+          const res = await orca.host.call('terminal.read', { terminalId: cleanTerminalId, maxLines })
+          lines = res.lines || []
+        } catch (hostErr) {
+          let activeEnv =
+            cachedWs?.activeHost?.kind === 'environment' ? cachedWs.activeHost.environmentId : undefined
+          if (!activeEnv) {
+            const snap = await discoverHostSnapshot(orca).catch(() => null)
+            if (snap?.activeHost.kind === 'environment') {
+              activeEnv = snap.activeHost.environmentId
+            }
+          }
+          if (activeEnv) {
+            lines = await readViaCli(activeEnv)
+          }
+          if (!lines) throw hostErr
+        }
+      }
+
+      const text = (lines || []).join('\n').trim()
       if (!text) return { ok: false, error: t(cfg.locale, 'worker.error.emptyTerminal') }
       const title = safeSegment(input.title || 'terminal', 'terminal')
       const md = `# ${t(cfg.locale, 'worker.md.terminalTitle', { title: input.title || input.terminalId })}\n\n${wrapInMarkdownFence(text, 'text')}\n`
@@ -1162,40 +1676,146 @@ export default function activate(orca: OrcaWorkerApi): void {
     const cleanId = normalizeSessionId(input.sessionId)
     if (!cleanId) return { ok: false, error: t(cfg.locale, 'worker.error.invalidSessionId') }
 
-    // 1. Inspect session metadata via `orca agent show` to get full title, agent & paneKey
-    const shown = await runOrcaJsonAsync(['agent', 'show', cleanId])
-    const places = (shown?.result as { places?: Array<Record<string, unknown>> } | undefined)?.places
-    const place = Array.isArray(places) && places.length > 0 ? places[0] : undefined
-    const paneKey = typeof place?.paneKey === 'string' ? place.paneKey : undefined
-    const lastAssistantMessage = typeof place?.lastAssistantMessage === 'string' ? place.lastAssistantMessage : ''
-    const title = input.title || (typeof place?.title === 'string' && place.title) || cleanId.slice(0, 8)
-    const agent = input.agent || (typeof place?.agent === 'string' && place.agent) || 'agent'
+    const explicitEnv = sanitizeEnvironmentSelector(input.environmentId)
+    let hosts: HostInfo[] = cachedWs?.hosts || []
+    let activeHost: HostInfo | undefined = cachedWs?.activeHost
 
-    // 2. Prefer FULL local Antigravity transcript (both Orca GUI chat `agy-sessions` and terminal `antigravity-cli/brain`)
-    let turns: ChatTurn[] | null = null
-    if (agent === 'antigravity') {
-      if (paneKey) turns = await tryReadFullAgyTranscript(paneKey)
-      if (!turns || !turns.length) {
-        turns = await tryReadTerminalAgyCliTranscript({ lastAssistantMessage, title })
+    // When no explicit environment is provided, ensure we know all paired hosts so manual session IDs resolve across hosts
+    if (!explicitEnv) {
+      try {
+        const snap = await discoverHostSnapshot(orca)
+        if (snap.hosts.length > 0) {
+          hosts = snap.hosts
+          activeHost = snap.activeHost
+        }
+      } catch {
+        // Use cached hosts if available
       }
     }
 
-    // 3. Fallback to official `orca agent read --limit 100` for other agents (Claude/Codex/Gemini/etc.)
-    if (!turns || !turns.length) {
-      const limit = Math.min(100, Math.max(1, input.limit || 100))
-      const parsed = await runOrcaJsonAsync(['agent', 'read', cleanId, '--limit', String(limit)])
-      const result = parsed?.result as { entries?: Array<Record<string, unknown>> } | undefined
-      if (result && Array.isArray(result.entries)) {
-        turns = extractConversationTurns(result.entries)
+    const probeOrder = buildSessionProbeOrder({
+      explicitEnvironmentId: explicitEnv || undefined,
+      explicitHostId: input.hostId,
+      activeHost,
+      hosts
+    })
+
+    const limit = Math.min(100, Math.max(1, input.limit || 100))
+    let resolvedEnvId = probeOrder[0] || 'local'
+    let resolvedTitle = input.title || cleanId.slice(0, 8)
+    let resolvedAgent = input.agent || 'agent'
+    let resolvedHostName = input.hostName || ''
+    let turns: ChatTurn[] | null = null
+    let fallbackCandidate: {
+      envId: string
+      title: string
+      agent: string
+      hostName: string
+      lastAssistantMessage: string
+      isLocal: boolean
+    } | null = null
+
+    for (const envId of probeOrder) {
+      // Skip paired hosts recently confirmed unreachable during multi-host probing (explicit targeting still retries)
+      if (!explicitEnv && envId !== 'local') {
+        const failedAt = pairedNegativeCache.get(envId)
+        if (failedAt && Date.now() - failedAt < PAIRED_NEGATIVE_CACHE_MS) {
+          continue
+        }
       }
+
+      // 1. Inspect session metadata via `orca agent show` on this host
+      const shown = await runOrcaJsonAsync(['agent', 'show', cleanId], { environmentId: envId, timeout: 6000 })
+      // On paired remote servers, `null` indicates `agent_unknown` or unreachable/timed-out host — skip redundant 8s `agent read`
+      if (!shown && envId !== 'local') {
+        continue
+      }
+      if (shown && envId !== 'local') {
+        pairedNegativeCache.delete(envId)
+      }
+      const places = (shown?.result as { places?: Array<Record<string, unknown>> } | undefined)?.places
+      const place = Array.isArray(places) && places.length > 0 ? places[0] : undefined
+      const paneKey = (typeof place?.paneKey === 'string' && place.paneKey) || (envId === resolvedEnvId ? input.paneKey : undefined)
+      const lastAssistantMessage = typeof place?.lastAssistantMessage === 'string' ? place.lastAssistantMessage : ''
+      const placeHostId = typeof place?.hostId === 'string' ? place.hostId : undefined
+      const title = input.title || (typeof place?.title === 'string' && place.title) || cleanId.slice(0, 8)
+      let agent = input.agent || (typeof place?.agent === 'string' && place.agent) || 'agent'
+
+      const isLocal = isLocalSessionExecution({
+        environmentId: envId,
+        placeHostId,
+        inputHostId: input.hostId
+      })
+
+      let candidateHostName = input.hostName || ''
+      if (!candidateHostName && !isLocal) {
+        if (envId !== 'local') {
+          candidateHostName = findHostById(hosts, `runtime:${envId}`).name
+        } else if (placeHostId) {
+          candidateHostName = findHostById(hosts, placeHostId).name
+        }
+      }
+
+      let candidateTurns: ChatTurn[] | null = null
+
+      // 2. Prefer FULL local Antigravity transcript ONLY when session actually executes on this local machine
+      if (isLocal && agent === 'antigravity') {
+        if (paneKey) candidateTurns = await tryReadFullAgyTranscript(paneKey)
+        if (!candidateTurns || !candidateTurns.length) {
+          candidateTurns = await tryReadTerminalAgyCliTranscript({ lastAssistantMessage, title })
+        }
+      }
+
+      // 3. Official `orca agent read --limit 100` routed to the owning host (--environment <envId>)
+      if (!candidateTurns || !candidateTurns.length) {
+        const parsed = await runOrcaJsonAsync(['agent', 'read', cleanId, '--limit', String(limit)], {
+          environmentId: envId,
+          timeout: 8000
+        })
+        const result = parsed?.result as { agent?: unknown; entries?: Array<Record<string, unknown>> } | undefined
+        if (result && typeof result.agent === 'string' && result.agent.trim() && agent === 'agent') {
+          agent = result.agent.trim()
+        }
+        if (result && Array.isArray(result.entries)) {
+          candidateTurns = extractConversationTurns(result.entries)
+        }
+      }
+
+      if (candidateTurns && candidateTurns.length > 0) {
+        resolvedEnvId = envId
+        resolvedTitle = title
+        resolvedAgent = agent
+        resolvedHostName = isLocal ? '' : candidateHostName
+        turns = candidateTurns
+        break
+      }
+
+      if (lastAssistantMessage.trim() && !fallbackCandidate) {
+        fallbackCandidate = {
+          envId,
+          title,
+          agent,
+          hostName: isLocal ? '' : candidateHostName,
+          lastAssistantMessage,
+          isLocal
+        }
+      }
+
+      // If `agent show` confirmed this environment owns the session, don't search unrelated hosts
+      if (place) break
     }
 
     // 4. Final graceful fallback if Orca reports `agent_no_transcript` but has `lastAssistantMessage`
-    if ((!turns || !turns.length) && lastAssistantMessage.trim()) {
+    if ((!turns || !turns.length) && fallbackCandidate) {
+      resolvedEnvId = fallbackCandidate.envId
+      resolvedTitle = fallbackCandidate.title
+      resolvedAgent = fallbackCandidate.agent
+      resolvedHostName = fallbackCandidate.hostName
+      const noteKey = fallbackCandidate.isLocal ? 'worker.md.fallbackNote' : 'worker.md.fallbackNoteRemote'
       turns = [
         {
           role: 'assistant',
-          text: `${lastAssistantMessage.trim()}\n\n${t(cfg.locale, 'worker.md.fallbackNote')}`
+          text: `${fallbackCandidate.lastAssistantMessage.trim()}\n\n${t(cfg.locale, noteKey)}`
         }
       ]
     }
@@ -1205,16 +1825,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const md = formatConversationTurnsMarkdown({
-      title,
-      agent,
+      title: resolvedTitle,
+      agent: resolvedAgent,
       sessionId: cleanId,
       turns,
-      locale: cfg.locale
+      locale: cfg.locale,
+      ...(resolvedHostName ? { hostName: resolvedHostName } : {})
     })
     const d = new Date()
     const p = (n: number) => String(n).padStart(2, '0')
     const hms = `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
-    const fname = `${hms}-${safeSegment(title, 'chat').slice(0, 36)}.md`
+    const fname = `${hms}-${safeSegment(resolvedTitle, 'chat').slice(0, 36)}.md`
     return publishContent({
       content: md,
       group: input.group,
@@ -1223,7 +1844,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       copyUrl: input.copyUrl,
       sourceKind: 'chat',
       turns,
-      chatMeta: { title, agent, sessionId: cleanId, messageCount: turns.length }
+      chatMeta: {
+        title: resolvedTitle,
+        agent: resolvedAgent,
+        sessionId: cleanId,
+        messageCount: turns.length,
+        ...(resolvedHostName ? { hostName: resolvedHostName } : {})
+      }
     })
   })
 
@@ -1279,7 +1906,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         const pluginKey = await resolvePluginKey()
         const cli = findOrcaCli()
         const child = spawn(cli, ['plugin', 'open', pluginKey, '--panel', PLUGIN_ID, '--json'], {
-          stdio: ['ignore', 'pipe', 'pipe']
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: buildCleanOrcaEnv()
         })
         let out = ''
         let err = ''
@@ -1290,7 +1918,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             cachedPluginKey = ''
             orca.log(`openPanel exited ${code}: ${(err || out).slice(0, 200)}`)
           }
-          void notifyUpdated()
+          void notifyUpdated({ refreshWorkspace: true })
         })
         child.on('error', (e) => {
           cachedPluginKey = ''
@@ -1341,5 +1969,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 }
 
 export async function deactivate(): Promise<void> {
+  sshNegativeCache.clear()
+  pairedNegativeCache.clear()
   await stopLanServer()
 }

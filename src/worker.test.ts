@@ -317,3 +317,495 @@ test('tryReadTerminalAgyCliTranscript matches terminal antigravity transcript by
     await fs.rm(tmpRoot, { recursive: true, force: true })
   }
 })
+
+test('multi-host paired server discovery lists remote chats & terminals, routes share.chat/share.terminal, and probes manual session IDs across hosts', async () => {
+  const cliCalls: Array<{ args: string[]; environmentId?: string }> = []
+  main.setWorkerRuntimeOverrides({
+    async runOrcaJson(args, opts) {
+      cliCalls.push({ args, environmentId: opts?.environmentId })
+      const cmd = args.slice(0, 2).join(' ')
+      if (cmd === 'host list') {
+        return {
+          ok: true,
+          result: {
+            hosts: [
+              { kind: 'local', id: 'local', name: 'this machine', machineName: 'LocalMac' },
+              { kind: 'environment', id: 'env-gpu', name: 'GPU-Server', selector: '--environment env-gpu', connected: true },
+              { kind: 'environment', id: 'env-offline', name: 'Offline-Box', selector: '--environment env-offline', connected: false }
+            ]
+          }
+        }
+      }
+      if (cmd === 'environment list') {
+        return { ok: true, result: { environments: [{ id: 'env-gpu', name: 'GPU-Server' }] } }
+      }
+      if (cmd === 'agent list' && opts?.environmentId === 'local') {
+        return {
+          ok: true,
+          result: {
+            agents: [
+              {
+                orcaSessionId: 'local-sess-1',
+                kind: 'chat',
+                agent: 'codex',
+                state: 'done',
+                worktreeId: 'repo1::/tmp/local-ws',
+                workspace: 'local-ws',
+                hostId: 'local',
+                title: 'Local Session',
+                updatedAt: 2000
+              }
+            ],
+            hostScope: { hostIds: ['local'], omittedHostIds: ['runtime:env-gpu'] }
+          }
+        }
+      }
+      if (cmd === 'agent list' && opts?.environmentId === 'env-gpu') {
+        return {
+          ok: true,
+          result: {
+            agents: [
+              {
+                orcaSessionId: 'remote-sess-99',
+                kind: 'chat',
+                agent: 'claude',
+                state: 'done',
+                worktreeId: 'repo2::/srv/ml-pipeline',
+                workspace: 'ml-pipeline',
+                hostId: 'local',
+                title: 'Train Vision Model',
+                updatedAt: 1500
+              }
+            ]
+          }
+        }
+      }
+      if (cmd === 'agent list' && opts?.environmentId === 'env-offline') {
+        return null
+      }
+      if (cmd === 'terminal list' && opts?.environmentId === 'env-gpu') {
+        return {
+          ok: true,
+          result: {
+            terminals: [
+              {
+                handle: 'term_remote_1',
+                title: 'gpu-train',
+                worktreePath: '/srv/ml-pipeline',
+                connected: true
+              }
+            ]
+          }
+        }
+      }
+      if (cmd === 'agent show' && args[2] === 'local-sess-1') {
+        if (opts?.environmentId === 'local') {
+          return {
+            ok: true,
+            result: {
+              places: [
+                {
+                  orcaSessionId: 'local-sess-1',
+                  agent: 'codex',
+                  title: 'Local Session',
+                  hostId: 'local',
+                  lastAssistantMessage: 'Local build succeeded.'
+                }
+              ]
+            }
+          }
+        }
+        return null
+      }
+      if (cmd === 'agent read' && args[2] === 'local-sess-1' && opts?.environmentId === 'local') {
+        return {
+          ok: true,
+          result: {
+            agent: 'codex',
+            entries: [
+              { kind: 'message', role: 'user', text: 'Run local build' },
+              { kind: 'message', role: 'assistant', text: 'Local build succeeded.' }
+            ]
+          }
+        }
+      }
+      if (cmd === 'agent show' && args[2] === 'remote-sess-99') {
+        if (opts?.environmentId === 'env-gpu') {
+          return {
+            ok: true,
+            result: {
+              places: [
+                {
+                  orcaSessionId: 'remote-sess-99',
+                  agent: 'claude',
+                  title: 'Train Vision Model',
+                  hostId: 'local',
+                  lastAssistantMessage: 'Epoch 10 completed with 98.2% accuracy.'
+                }
+              ]
+            }
+          }
+        }
+        return { ok: true, result: { places: [] } }
+      }
+      if (cmd === 'agent read' && args[2] === 'remote-sess-99' && opts?.environmentId === 'env-gpu') {
+        return {
+          ok: true,
+          result: {
+            agent: 'claude',
+            entries: [
+              { kind: 'message', role: 'user', text: 'Start training on GPU 0' },
+              { kind: 'tool', name: 'bash', state: 'completed' },
+              { kind: 'message', role: 'assistant', text: 'Epoch 10 completed with 98.2% accuracy.' }
+            ]
+          }
+        }
+      }
+      if (cmd === 'terminal read' && opts?.environmentId === 'env-gpu') {
+        return {
+          ok: true,
+          result: {
+            terminal: {
+              handle: 'term_remote_1',
+              status: 'running',
+              tail: ['epoch 1/10 loss=0.42', 'epoch 10/10 loss=0.05']
+            }
+          }
+        }
+      }
+      return null
+    }
+  })
+
+  const host = mockHost({
+    settings: { mode: 'builtin-lan', port: 0, advertisedHost: '127.0.0.1', folderGranularity: 'day' },
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-remote-1',
+        branch: 'main',
+        displayName: 'ml-pipeline',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-remote-1',
+            kind: 'worktree',
+            name: 'ml-pipeline',
+            path: '/srv/ml-pipeline',
+            branch: 'main',
+            hostId: 'runtime:env-gpu'
+          },
+          {
+            id: 'ws-local-1',
+            kind: 'worktree',
+            name: 'local-ws',
+            path: '/tmp/local-ws',
+            branch: 'main',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+
+  try {
+    const st = await worker.request('share.state')
+    assert.equal(st.activeHost?.kind, 'environment')
+    assert.equal(st.activeHost?.name, 'GPU-Server')
+    assert.equal(st.activeHost?.environmentId, 'env-gpu')
+    // Must NEVER scan local filesystem for a paired remote workspace path
+    assert.equal(st.recentFiles.length, 0)
+
+    // Chats include both paired server (prioritized first because it is active!) and local
+    assert.equal(st.chats.length, 2)
+    assert.equal(st.chats[0].sessionId, 'remote-sess-99')
+    assert.equal(st.chats[0].environmentId, 'env-gpu')
+    assert.equal(st.chats[0].hostName, 'GPU-Server')
+    assert.equal(st.chats[1].sessionId, 'local-sess-1')
+
+    // Paired server terminals are discovered
+    assert.equal(st.terminals.length, 1)
+    assert.equal(st.terminals[0].id, 'term_remote_1')
+    assert.equal(st.terminals[0].environmentId, 'env-gpu')
+    assert.equal(st.terminals[0].hostName, 'GPU-Server')
+
+    // Offline paired server (connected: false) must NOT be polled during share.state
+    assert.equal(
+      cliCalls.some((c) => c.environmentId === 'env-offline'),
+      false
+    )
+
+    // 1-click remote chat share routes via --environment env-gpu and renders Host metadata
+    const chatRes = await worker.request('share.chat', {
+      sessionId: 'remote-sess-99',
+      title: 'Train Vision Model',
+      agent: 'claude',
+      environmentId: 'env-gpu',
+      hostId: 'runtime:env-gpu',
+      hostName: 'GPU-Server',
+      copyUrl: false
+    })
+    assert.equal(chatRes.ok, true)
+    assert.equal(chatRes.item?.chatMeta?.hostName, 'GPU-Server')
+    assert.equal(chatRes.item?.chatMeta?.messageCount, 2)
+    const chatHtml = await (await fetch(chatRes.item!.url)).text()
+    assert.ok(chatHtml.includes('GPU-Server'))
+    assert.ok(chatHtml.includes('Epoch 10 completed with 98.2% accuracy.'))
+    assert.ok(!chatHtml.includes('href="/d/'))
+
+    // Manual session ID paste (no environmentId) auto-probes across hosts & deduplicates identical conversation
+    const manualRes = await worker.request('share.chat', {
+      sessionId: 'remote-sess-99',
+      copyUrl: false
+    })
+    assert.equal(manualRes.ok, true)
+    assert.equal(manualRes.deduplicated, true)
+    assert.equal(manualRes.item?.id, chatRes.item?.id)
+
+    // Remote paired terminal share reads via `orca terminal read --environment env-gpu`
+    const termRes = await worker.request('share.terminal', {
+      terminalId: 'term_remote_1',
+      title: 'gpu-train',
+      environmentId: 'env-gpu',
+      copyUrl: false
+    })
+    assert.equal(termRes.ok, true)
+    const termRaw = await (await fetch(termRes.item!.rawUrl)).text()
+    assert.ok(termRaw.includes('epoch 10/10 loss=0.05'))
+
+    // Manual paste of a local session ID while remote host filter is selected must:
+    // 1) skip redundant `agent read` on env-gpu after `agent show` returns null
+    // 2) treat resolved local session as local (no bogus `@LocalMac` hostName) and dedup with direct local click
+    const crossHintLocal = await worker.request('share.chat', {
+      sessionId: 'local-sess-1',
+      hostId: 'runtime:env-gpu',
+      copyUrl: false
+    })
+    assert.equal(crossHintLocal.ok, true)
+    assert.equal(crossHintLocal.item?.chatMeta?.hostName, undefined)
+    assert.equal(
+      cliCalls.some((c) => c.args[0] === 'agent' && c.args[1] === 'read' && c.args[2] === 'local-sess-1' && c.environmentId === 'env-gpu'),
+      false
+    )
+    const directLocal = await worker.request('share.chat', {
+      sessionId: 'local-sess-1',
+      environmentId: 'local',
+      hostId: 'local',
+      copyUrl: false
+    })
+    assert.equal(directLocal.ok, true)
+    assert.equal(directLocal.deduplicated, true)
+    assert.equal(directLocal.item?.id, crossHintLocal.item?.id)
+
+    // Invalid CLI flag-like terminalId is rejected cleanly
+    const badTermRes = await worker.request('share.terminal', {
+      terminalId: '--help',
+      environmentId: 'env-gpu',
+      copyUrl: false
+    })
+    assert.equal(badTermRes.ok, false)
+
+    // Paired remote file path returns helpful custom-editor guidance instead of local ENOENT
+    const fileRes = await worker.request('share.file', {
+      filePath: '/srv/ml-pipeline/README.md',
+      hostId: 'runtime:env-gpu',
+      copyUrl: false
+    })
+    assert.equal(fileRes.ok, false)
+    assert.ok((fileRes.error || '').includes('Intranet Share'))
+    assert.ok(cliCalls.some((c) => c.args[0] === 'agent' && c.args[1] === 'read' && c.environmentId === 'env-gpu'))
+  } finally {
+    main.setWorkerRuntimeOverrides(null)
+    await worker.deactivate()
+  }
+})
+
+test('relative-path share.file on a paired remote host before share.state returns custom-editor guidance instead of touching local disk', async () => {
+  main.setWorkerRuntimeOverrides({
+    async runOrcaJson(args) {
+      const cmd = args.slice(0, 2).join(' ')
+      if (cmd === 'host list') {
+        return {
+          ok: true,
+          result: {
+            hosts: [
+              { kind: 'local', id: 'local', name: 'this machine', machineName: 'LocalMac' },
+              { kind: 'environment', id: 'env-gpu', name: 'GPU-Server', connected: true }
+            ]
+          }
+        }
+      }
+      if (cmd === 'environment list') return { ok: true, result: { environments: [] } }
+      if (cmd === 'agent list') return { ok: true, result: { agents: [] } }
+      if (cmd === 'terminal list') return { ok: true, result: { terminals: [] } }
+      return null
+    }
+  })
+
+  const host = mockHost({
+    settings: { mode: 'builtin-lan', port: 0, advertisedHost: '127.0.0.1' },
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-remote-cold',
+        branch: 'main',
+        displayName: 'remote-repo',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-remote-cold',
+            kind: 'worktree',
+            name: 'remote-repo',
+            path: '/srv/remote-repo',
+            branch: 'main',
+            hostId: 'runtime:env-gpu'
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    // Call share.file BEFORE share.state has populated cachedWs
+    const res = await worker.request('share.file', {
+      filePath: 'README.md',
+      copyUrl: false
+    })
+    assert.equal(res.ok, false)
+    assert.ok((res.error || '').includes('Intranet Share'))
+  } finally {
+    main.setWorkerRuntimeOverrides(null)
+    await worker.deactivate()
+  }
+})
+
+test('SSH host workspace lists & shares remote docs via SSH and enforces 10 MB limit without touching local disk', async () => {
+  const sshCalls: Array<{ target: string; cmd: string }> = []
+  main.setWorkerRuntimeOverrides({
+    async runOrcaJson(args) {
+      const cmd = args.slice(0, 2).join(' ')
+      if (cmd === 'host list') {
+        return {
+          ok: true,
+          result: {
+            hosts: [
+              { kind: 'local', id: 'local', name: 'this machine', machineName: 'LocalMac' },
+              { kind: 'ssh', id: 'ssh-gpu', name: 'gpu-box', selector: '--host ssh:ssh-gpu', connected: true }
+            ]
+          }
+        }
+      }
+      if (cmd === 'environment list') return { ok: true, result: { environments: [] } }
+      if (cmd === 'agent list') return { ok: true, result: { agents: [] } }
+      return null
+    },
+    async runSshCommand(target, cmd) {
+      sshCalls.push({ target, cmd })
+      if (cmd.startsWith('find ')) {
+        return {
+          ok: true,
+          code: 0,
+          stdout: '/home/dev/proj/docs/report.md\n/home/dev/proj/.git/ignore.md\n',
+          stderr: ''
+        }
+      }
+      if (cmd.includes('huge.md')) {
+        return { ok: false, code: 3, stdout: '', stderr: '' }
+      }
+      return {
+        ok: true,
+        code: 0,
+        stdout: '# Remote SSH Report\n\nAll GPU checks passed.\n',
+        stderr: ''
+      }
+    }
+  })
+
+  const host = mockHost({
+    settings: { mode: 'builtin-lan', port: 0, advertisedHost: '127.0.0.1', folderGranularity: 'day' },
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-ssh-1',
+        branch: 'main',
+        displayName: 'proj',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-ssh-1',
+            kind: 'worktree',
+            name: 'proj',
+            path: '/home/dev/proj',
+            branch: 'main',
+            hostId: 'ssh:ssh-gpu'
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+
+  try {
+    const st = await worker.request('share.state')
+    assert.equal(st.activeHost?.kind, 'ssh')
+    assert.equal(st.activeHost?.name, 'gpu-box')
+    assert.equal(st.recentFiles.length, 1)
+    assert.equal(st.recentFiles[0].relPath, 'docs/report.md')
+    assert.equal(st.recentFiles[0].sshHost, 'gpu-box')
+
+    const shareRes = await worker.request('share.file', {
+      filePath: st.recentFiles[0].absPath,
+      hostId: st.recentFiles[0].hostId,
+      sshHost: st.recentFiles[0].sshHost,
+      copyUrl: false
+    })
+    assert.equal(shareRes.ok, true)
+    assert.equal(shareRes.item?.sourceKind, 'file')
+    const raw = await (await fetch(shareRes.item!.rawUrl)).text()
+    assert.ok(raw.includes('All GPU checks passed.'))
+
+    // Oversized remote SSH file returns clean size limit error
+    const bigRes = await worker.request('share.file', {
+      filePath: '/home/dev/proj/huge.md',
+      hostId: 'ssh:ssh-gpu',
+      sshHost: 'gpu-box',
+      copyUrl: false
+    })
+    assert.equal(bigRes.ok, false)
+    assert.ok((bigRes.error || '').includes('10 MB'))
+    assert.ok(sshCalls.every((c) => c.target === 'gpu-box'))
+  } finally {
+    main.setWorkerRuntimeOverrides(null)
+    await worker.deactivate()
+  }
+})
+
+test('share.text accepts sourceKind=file for documents shared from the custom editor', async () => {
+  const host = mockHost({
+    settings: { mode: 'builtin-lan', port: 0, advertisedHost: '127.0.0.1' }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const res = await worker.request('share.text', {
+      content: '<!doctype html><html><body><h1>Live Report</h1></body></html>',
+      filename: 'live-report.html',
+      format: 'html',
+      sourceKind: 'file',
+      copyUrl: false
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.item?.sourceKind, 'file')
+    assert.equal(res.item?.format, 'html')
+    const served = await (await fetch(res.item!.url)).text()
+    assert.ok(served.includes('<h1>Live Report</h1>'))
+  } finally {
+    await worker.deactivate()
+  }
+})

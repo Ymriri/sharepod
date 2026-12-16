@@ -167,3 +167,141 @@ test('exposes Bearer token configuration in http-put mode', async () => {
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+test('supports multi-host chat filtering, paired host chat/terminal forwarding, and remote host doc hint', async () => {
+  const current = makeSampleState({
+    activeHost: { hostId: 'runtime:env-gpu', kind: 'environment', name: 'GPU-Server', environmentId: 'env-gpu', connected: true },
+    hosts: [
+      { hostId: 'local', kind: 'local', name: 'LocalMac', connected: true },
+      { hostId: 'runtime:env-gpu', kind: 'environment', name: 'GPU-Server', environmentId: 'env-gpu', connected: true }
+    ],
+    chats: [
+      {
+        sessionId: 'remote-sess-99',
+        title: 'Train Vision Model',
+        agent: 'claude',
+        workspace: 'ml-pipeline',
+        kind: 'chat',
+        state: 'done',
+        updatedAt: Date.now(),
+        hostId: 'runtime:env-gpu',
+        hostName: 'GPU-Server / ssh-node-1',
+        environmentId: 'env-gpu'
+      },
+      {
+        sessionId: 'local-sess-1',
+        title: 'Local Refactor',
+        agent: 'codex',
+        workspace: 'web-app',
+        kind: 'chat',
+        state: 'done',
+        updatedAt: Date.now() - 1000,
+        hostId: 'local',
+        hostName: 'LocalMac'
+      }
+    ],
+    recentFiles: [],
+    terminals: [
+      {
+        id: 'term_remote_1',
+        title: 'gpu-train',
+        hostId: 'runtime:env-gpu',
+        hostName: 'GPU-Server / ssh-node-1',
+        environmentId: 'env-gpu'
+      }
+    ]
+  })
+
+  let capturedChatInput: Record<string, unknown> | null = null
+  let capturedTermInput: Record<string, unknown> | null = null
+
+  const host = mockHost({
+    requests: {
+      'share.state': () => current,
+      'share.chat': (input) => {
+        capturedChatInput = input as unknown as Record<string, unknown>
+        return {
+          ok: true,
+          copied: true,
+          item: {
+            id: 'rc1',
+            group: '2026-12-16',
+            filename: 'remote.md',
+            format: 'md',
+            mode: 'builtin-lan',
+            sourceKind: 'chat',
+            chatMeta: { title: 'Train Vision Model', agent: 'claude', sessionId: 'remote-sess-99', messageCount: 2, hostName: 'GPU-Server' },
+            url: 'http://192.168.1.25:17890/s/2026-12-16/remote.md',
+            rawUrl: 'http://192.168.1.25:17890/raw/2026-12-16/remote.md',
+            downloadUrl: 'http://192.168.1.25:17890/download/2026-12-16/remote.md',
+            size: 120,
+            createdAt: Date.now()
+          }
+        }
+      },
+      'share.terminal': (input) => {
+        capturedTermInput = input as unknown as Record<string, unknown>
+        return {
+          ok: true,
+          copied: true,
+          item: {
+            id: 'rt1',
+            group: '2026-12-16',
+            filename: 'gpu-train.md',
+            format: 'md',
+            mode: 'builtin-lan',
+            sourceKind: 'terminal',
+            url: 'http://192.168.1.25:17890/s/2026-12-16/gpu-train.md',
+            rawUrl: 'http://192.168.1.25:17890/raw/2026-12-16/gpu-train.md',
+            downloadUrl: 'http://192.168.1.25:17890/download/2026-12-16/gpu-train.md',
+            size: 80,
+            createdAt: Date.now()
+          }
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host, locale: 'en-US' })
+  assert.ok(view.find({ text: /Remote host: GPU-Server/ }))
+  assert.ok(view.find({ text: /Remote Host Docs/ }))
+  assert.ok(view.find({ text: /Intranet Share/ }))
+
+  // Filter by paired host via Select (uses canonical host label from st.hosts, not inner SSH suffix)
+  const hostSelect = view.find({ label: 'Host' })
+  assert.ok(hostSelect)
+  const opts = (hostSelect.props.options as Array<{ value: string; label: string }>) || []
+  assert.ok(opts.some((o) => o.value === 'runtime:env-gpu' && o.label === 'GPU-Server (1)'))
+  await view.select({ label: 'Host' }, 'runtime:env-gpu')
+  assert.ok(view.find({ label: 'Train Vision Model' }))
+  assert.equal(view.find({ label: 'Local Refactor' }), null)
+
+  // Clicking remote chat forwards environmentId & hostId cleanly without undefined values
+  await view.press({ label: 'Train Vision Model' })
+  assert.equal(capturedChatInput?.environmentId, 'env-gpu')
+  assert.equal(capturedChatInput?.hostId, 'runtime:env-gpu')
+  assert.equal(capturedChatInput?.hostName, 'GPU-Server / ssh-node-1')
+
+  // Clicking paired terminal forwards environmentId cleanly
+  await view.toggle({ label: 'Active Terminals (1)' })
+  await view.press({ label: 'gpu-train' })
+  assert.equal(capturedTermInput?.environmentId, 'env-gpu')
+
+  // When remote chats disappear, stale hostFilter must NOT leak into manual Session ID sharing
+  const localOnlyState = makeSampleState({
+    activeHost: { hostId: 'local', kind: 'local', name: 'LocalMac', connected: true },
+    hosts: [{ hostId: 'local', kind: 'local', name: 'LocalMac', connected: true }],
+    chats: [current.chats[1]]
+  })
+  await view.post('share.updated', localOnlyState)
+  capturedChatInput = null
+  await view.toggle({ label: 'Share by Session ID / Paste Text (Optional)' })
+  await view.type({ label: 'orcaSessionId / orcaTabId' }, 'manual-local-123')
+  await view.press({ text: 'Share Session' })
+  assert.equal(capturedChatInput?.sessionId, 'manual-local-123')
+  assert.equal(capturedChatInput?.hostId, undefined)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})

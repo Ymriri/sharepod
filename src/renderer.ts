@@ -346,6 +346,7 @@ export function renderChatPage(opts: {
   turns: ChatTurn[]
   createdAt: number
   locale?: UiLocale
+  hostName?: string
 }): string {
   const locale: UiLocale = opts.locale ?? 'en'
   const dateLocale = t(locale, 'renderer.dateLocale')
@@ -458,6 +459,7 @@ ${SHARED_STYLES}
       <h1>${escapeHtml(opts.title)}</h1>
       <div class="hero-meta">
         <span>🤖 ${escapeHtml(t(locale, 'renderer.metaAgent'))} <strong>${escapeHtml(opts.agent)}</strong></span>
+        ${opts.hostName ? `<span>·</span><span>🖥️ ${escapeHtml(t(locale, 'renderer.metaHost'))} <strong>${escapeHtml(opts.hostName)}</strong></span>` : ''}
         <span>·</span>
         <span>💬 ${escapeHtml(t(locale, 'renderer.metaMessages', { count: opts.turns.length }))}</span>
         <span>·</span>

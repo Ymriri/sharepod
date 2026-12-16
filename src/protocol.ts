@@ -1,9 +1,19 @@
-// Panel <-> Worker typed contract for Intranet Share v0.5.0.
+// Panel <-> Worker typed contract for Intranet Share v0.6.0.
 import type { LanguageSetting, UiLocale } from './i18n'
 
 export type { LanguageSetting, UiLocale }
 export type ShareFormat = 'md' | 'html' | 'txt'
 export type ShareMode = 'builtin-lan' | 'http-put'
+export type HostKind = 'local' | 'environment' | 'ssh'
+
+export interface HostInfo {
+  hostId: string
+  kind: HostKind
+  name: string
+  environmentId?: string
+  sshTargetId?: string
+  connected?: boolean
+}
 
 export interface ChatTurn {
   role: 'user' | 'assistant'
@@ -23,7 +33,7 @@ export interface ShareRecord {
   createdAt: number
   contentHash?: string
   sourceKind?: 'snippet' | 'file' | 'terminal' | 'chat'
-  chatMeta?: { title: string; agent: string; sessionId: string; messageCount: number }
+  chatMeta?: { title: string; agent: string; sessionId: string; messageCount: number; hostName?: string }
 }
 
 export interface RecentFileItem {
@@ -31,11 +41,18 @@ export interface RecentFileItem {
   absPath: string
   name: string
   updatedAt: number
+  hostId?: string
+  hostName?: string
+  sshHost?: string
 }
 
 export interface LiveTerminalItem {
   id: string
   title: string
+  hostId?: string
+  hostName?: string
+  environmentId?: string
+  workspace?: string
 }
 
 export interface ChatSessionItem {
@@ -47,6 +64,9 @@ export interface ChatSessionItem {
   kind: string
   state: string
   updatedAt: number
+  hostId?: string
+  hostName?: string
+  environmentId?: string
 }
 
 export interface ShareState {
@@ -59,6 +79,8 @@ export interface ShareState {
   allowDirectoryBrowse: boolean
   defaultFolder: string
   workspaceName: string
+  activeHost?: HostInfo
+  hosts?: HostInfo[]
   chats: ChatSessionItem[]
   recentFiles: RecentFileItem[]
   terminals: LiveTerminalItem[]
@@ -67,6 +89,7 @@ export interface ShareState {
 
 export interface ShareStateInput {
   locale?: string
+  forceRefresh?: boolean
 }
 
 export interface ShareTextInput {
@@ -75,12 +98,15 @@ export interface ShareTextInput {
   filename?: string
   format?: ShareFormat
   copyUrl?: boolean
+  sourceKind?: 'snippet' | 'file'
 }
 
 export interface ShareFileInput {
   filePath: string
   group?: string
   copyUrl?: boolean
+  hostId?: string
+  sshHost?: string
 }
 
 export interface ShareTerminalInput {
@@ -89,6 +115,7 @@ export interface ShareTerminalInput {
   maxLines?: number
   group?: string
   copyUrl?: boolean
+  environmentId?: string
 }
 
 export interface ShareChatInput {
@@ -98,6 +125,10 @@ export interface ShareChatInput {
   limit?: number
   group?: string
   copyUrl?: boolean
+  environmentId?: string
+  hostId?: string
+  hostName?: string
+  paneKey?: string
 }
 
 export interface ShareResult {

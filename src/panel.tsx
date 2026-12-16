@@ -29,10 +29,19 @@ import {
   type PanelContext
 } from 'orca'
 import { resolveLocale, t, type MessageKey, type UiLocale } from './i18n'
-import type { ShareFormat, ShareRecord, ShareResult, ShareState } from './protocol'
+import type {
+  ChatSessionItem,
+  LiveTerminalItem,
+  RecentFileItem,
+  ShareFormat,
+  ShareRecord,
+  ShareResult,
+  ShareState
+} from './protocol'
 
 const state = atom<ShareState | null>(null)
 const chatQuery = atom('')
+const hostFilter = atom('all')
 const customGroup = atom('')
 const sessionIdInput = atom('')
 const tokenInput = atom('')
@@ -49,13 +58,18 @@ function activeLocale(st: ShareState | null): UiLocale {
   return resolveLocale(st?.language ?? 'auto', env.locale)
 }
 
-function refresh(): Promise<void> {
-  if (refreshInFlight) return refreshInFlight
+function refresh(forceRefresh = false): Promise<void> {
+  if (refreshInFlight && !forceRefresh) return refreshInFlight
   const loc = activeLocale(read(state))
   const signal = panelSignal
-  const req = env.locale
-    ? plugin.request('share.state', { locale: env.locale }, signal ? { signal } : undefined)
-    : plugin.request('share.state', undefined, signal ? { signal } : undefined)
+  const payload =
+    env.locale || forceRefresh
+      ? {
+          ...(env.locale ? { locale: env.locale } : {}),
+          ...(forceRefresh ? { forceRefresh: true } : {})
+        }
+      : undefined
+  const req = plugin.request('share.state', payload, signal ? { signal } : undefined)
   const current = req
     .then((next) => {
       if (!signal?.aborted) set(state, next)
@@ -113,44 +127,51 @@ async function handleShareClipboard(): Promise<void> {
   )
 }
 
-async function handleShareFile(absPath: string): Promise<void> {
+async function handleShareFile(file: RecentFileItem): Promise<void> {
   const grp = read(customGroup).trim()
   await runShareAction(
     () =>
       plugin.request('share.file', {
-        filePath: absPath,
+        filePath: file.absPath,
         copyUrl: true,
+        ...(file.hostId ? { hostId: file.hostId } : {}),
+        ...(file.sshHost ? { sshHost: file.sshHost } : {}),
         ...(grp ? { group: grp } : {})
       }),
     'panel.notice.sharedFile'
   )
 }
 
-async function handleShareTerminal(terminalId: string, title: string): Promise<void> {
+async function handleShareTerminal(term: LiveTerminalItem): Promise<void> {
   const grp = read(customGroup).trim()
   await runShareAction(
     () =>
       plugin.request('share.terminal', {
-        terminalId,
-        title,
+        terminalId: term.id,
+        title: term.title,
         maxLines: 300,
         copyUrl: true,
+        ...(term.environmentId ? { environmentId: term.environmentId } : {}),
         ...(grp ? { group: grp } : {})
       }),
     'panel.notice.sharedTerminal'
   )
 }
 
-async function handleShareChat(sessionId: string, title: string, agent: string): Promise<void> {
+async function handleShareChat(chat: ChatSessionItem): Promise<void> {
   const grp = read(customGroup).trim()
   await runShareAction(
     () =>
       plugin.request('share.chat', {
-        sessionId,
-        title,
-        agent,
+        sessionId: chat.sessionId,
+        title: chat.title,
+        agent: chat.agent,
         limit: 100,
         copyUrl: true,
+        environmentId: chat.environmentId || 'local',
+        ...(chat.hostId ? { hostId: chat.hostId } : {}),
+        ...(chat.hostName && chat.hostId && chat.hostId !== 'local' ? { hostName: chat.hostName } : {}),
+        ...(chat.paneKey ? { paneKey: chat.paneKey } : {}),
         ...(grp ? { group: grp } : {})
       }),
     'panel.notice.sharedChat'
@@ -233,15 +254,24 @@ async function handleClearToken(): Promise<void> {
   }
 }
 
+function resolveEffectiveHostFilter(st: ShareState | null, rawFilter: string): string {
+  if (!rawFilter || rawFilter === 'all') return 'all'
+  const chats = st?.chats || []
+  const distinctHosts = new Set(chats.map((c) => c.hostId || 'local'))
+  return distinctHosts.size > 1 && distinctHosts.has(rawFilter) ? rawFilter : 'all'
+}
+
 async function handleShareSessionId(): Promise<void> {
   const sid = read(sessionIdInput).trim()
   if (!sid) return
   const grp = read(customGroup).trim()
+  const selectedHost = resolveEffectiveHostFilter(read(state), read(hostFilter))
   const ok = await runShareAction(
     () =>
       plugin.request('share.chat', {
         sessionId: sid,
         copyUrl: true,
+        ...(selectedHost !== 'all' ? { hostId: selectedHost } : {}),
         ...(grp ? { group: grp } : {})
       }),
     'panel.notice.sharedChat'
@@ -270,15 +300,46 @@ export default function Panel() {
   const recent = read(lastItem)
   const items = st?.items || []
   const chats = st?.chats || []
+  const activeHost = st?.activeHost
+  const isRemoteActive = Boolean(activeHost && activeHost.kind !== 'local')
+
+  // Build host filter options whenever sessions span multiple hosts
+  const hostNameById = new Map<string, string>((st?.hosts || []).map((h) => [h.hostId, h.name]))
+  const chatHostCounts = new Map<string, { label: string; count: number }>()
+  for (const c of chats) {
+    const hid = c.hostId || 'local'
+    const existing = chatHostCounts.get(hid)
+    if (existing) {
+      existing.count += 1
+    } else {
+      const label = hid === 'local' ? t(loc, 'panel.host.local') : hostNameById.get(hid) || c.hostName || hid
+      chatHostCounts.set(hid, { label, count: 1 })
+    }
+  }
+  const hasMultipleChatHosts = chatHostCounts.size > 1
+  const effectiveHostFilter = resolveEffectiveHostFilter(st, read(hostFilter))
+
+  const hostFilterOptions = [
+    { value: 'all', label: t(loc, 'panel.hostFilterAll', { count: chats.length }) },
+    ...Array.from(chatHostCounts.entries()).map(([hid, info]) => ({
+      value: hid,
+      label: `${info.label} (${info.count})`
+    }))
+  ]
+
   const q = read(chatQuery).trim().toLowerCase()
-  const filteredChats = q
-    ? chats.filter(
-        (c) =>
-          c.title.toLowerCase().includes(q) ||
-          c.agent.toLowerCase().includes(q) ||
-          (c.workspace || '').toLowerCase().includes(q)
-      )
-    : chats
+  const filteredChats = chats.filter((c) => {
+    if (effectiveHostFilter !== 'all' && (c.hostId || 'local') !== effectiveHostFilter) {
+      return false
+    }
+    if (!q) return true
+    return (
+      c.title.toLowerCase().includes(q) ||
+      c.agent.toLowerCase().includes(q) ||
+      (c.workspace || '').toLowerCase().includes(q) ||
+      (c.hostName || '').toLowerCase().includes(q)
+    )
+  })
   const recentFiles = st?.recentFiles || []
   const terminals = st?.terminals || []
   const folderLabel = st?.defaultFolder || t(loc, 'panel.defaultFolderFallback')
@@ -303,9 +364,28 @@ export default function Panel() {
         <Heading level={2}>{t(loc, 'panel.title')}</Heading>
         <Row gap="xs" align="center">
           <Badge tone={st?.serverRunning || st?.mode === 'http-put' ? 'success' : 'neutral'}>{modeLabel}</Badge>
-          <IconButton icon="refresh" label={t(loc, 'panel.refresh')} variant="ghost" size="sm" onPress={() => void refresh()} />
+          <IconButton icon="refresh" label={t(loc, 'panel.refresh')} variant="ghost" size="sm" onPress={() => void refresh(true)} />
         </Row>
       </Row>
+
+      {isRemoteActive && activeHost && (
+        <Row justify="between" align="center" gap="xs">
+          <Text muted size="xs" truncate>
+            {t(loc, 'panel.host.activeRemote', {
+              host: activeHost.name,
+              kind:
+                activeHost.kind === 'environment'
+                  ? t(loc, 'panel.host.pairedBadge')
+                  : t(loc, 'panel.host.sshBadge')
+            })}
+          </Text>
+          <Badge tone="accent">
+            {activeHost.kind === 'environment'
+              ? t(loc, 'panel.host.pairedBadge')
+              : t(loc, 'panel.host.sshBadge')}
+          </Badge>
+        </Row>
+      )}
 
       <Stack gap="xs">
         <Button icon="copy" disabled={isBusy} onPress={handleShareClipboard}>
@@ -337,6 +417,15 @@ export default function Panel() {
       {chats.length > 0 && (
         <Collapsible title={t(loc, 'panel.chatsTitle', { count: chats.length })} defaultOpen>
           <Stack gap="xs">
+            {hasMultipleChatHosts && (
+              <Select
+                label={t(loc, 'panel.hostFilterLabel')}
+                labelHidden
+                value={effectiveHostFilter}
+                options={hostFilterOptions}
+                onChange={(v) => set(hostFilter, v)}
+              />
+            )}
             <Input
               label={t(loc, 'panel.searchChatsLabel')}
               labelHidden
@@ -348,16 +437,20 @@ export default function Panel() {
             <Box maxHeight={240} scroll="y" border radius="sm" padding="xs">
               {filteredChats.length > 0 ? (
                 <List label={t(loc, 'panel.chatsListLabel')}>
-                  {filteredChats.map((c) => (
-                    <ListItem
-                      key={`${c.sessionId}:${c.paneKey || ''}`}
-                      icon="agent"
-                      title={c.title}
-                      description={`${c.agent}${c.workspace ? ` · ${c.workspace}` : ''}`}
-                      disabled={isBusy}
-                      onPress={() => handleShareChat(c.sessionId, c.title, c.agent)}
-                    />
-                  ))}
+                  {filteredChats.map((c) => {
+                    const remoteSuffix =
+                      c.hostId && c.hostId !== 'local' && c.hostName ? ` · @${c.hostName}` : ''
+                    return (
+                      <ListItem
+                        key={`${c.environmentId || 'local'}:${c.sessionId}:${c.paneKey || ''}`}
+                        icon="agent"
+                        title={c.title}
+                        description={`${c.agent}${c.workspace ? ` · ${c.workspace}` : ''}${remoteSuffix}`}
+                        disabled={isBusy}
+                        onPress={() => handleShareChat(c)}
+                      />
+                    )
+                  })}
                 </List>
               ) : (
                 <Text muted size="xs">
@@ -369,39 +462,53 @@ export default function Panel() {
         </Collapsible>
       )}
 
-      {recentFiles.length > 0 && (
+      {recentFiles.length > 0 ? (
         <Collapsible title={t(loc, 'panel.recentFilesTitle', { count: recentFiles.length })}>
           <Box maxHeight={200} scroll="y" border radius="sm" padding="xs">
             <List label={t(loc, 'panel.recentFilesListLabel')}>
-              {recentFiles.map((f) => (
-                <ListItem
-                  key={f.absPath}
-                  icon="file-text"
-                  title={f.name}
-                  description={f.relPath}
-                  disabled={isBusy}
-                  onPress={() => handleShareFile(f.absPath)}
-                />
-              ))}
+              {recentFiles.map((f) => {
+                const remoteSuffix =
+                  f.hostId && f.hostId !== 'local' && f.hostName ? ` · @${f.hostName}` : ''
+                return (
+                  <ListItem
+                    key={`${f.hostId || 'local'}:${f.absPath}`}
+                    icon="file-text"
+                    title={f.name}
+                    description={`${f.relPath}${remoteSuffix}`}
+                    disabled={isBusy}
+                    onPress={() => handleShareFile(f)}
+                  />
+                )
+              })}
             </List>
           </Box>
         </Collapsible>
-      )}
+      ) : isRemoteActive && activeHost ? (
+        <Callout tone="neutral" icon="file-text" title={t(loc, 'panel.remoteDocsTitle')}>
+          <Text muted size="xs">
+            {t(loc, 'panel.remoteDocsHint', { host: activeHost.name })}
+          </Text>
+        </Callout>
+      ) : null}
 
       {terminals.length > 0 && (
         <Collapsible title={t(loc, 'panel.terminalsTitle', { count: terminals.length })}>
           <Box maxHeight={180} scroll="y" border radius="sm" padding="xs">
             <List label={t(loc, 'panel.terminalsListLabel')}>
-              {terminals.map((term) => (
-                <ListItem
-                  key={term.id}
-                  icon="terminal"
-                  title={term.title}
-                  description={t(loc, 'panel.terminalShareHint')}
-                  disabled={isBusy}
-                  onPress={() => handleShareTerminal(term.id, term.title)}
-                />
-              ))}
+              {terminals.map((term) => {
+                const remoteSuffix =
+                  term.hostId && term.hostId !== 'local' && term.hostName ? ` · @${term.hostName}` : ''
+                return (
+                  <ListItem
+                    key={`${term.environmentId || 'local'}:${term.id}`}
+                    icon="terminal"
+                    title={term.title}
+                    description={`${t(loc, 'panel.terminalShareHint')}${remoteSuffix}`}
+                    disabled={isBusy}
+                    onPress={() => handleShareTerminal(term)}
+                  />
+                )
+              })}
             </List>
           </Box>
         </Collapsible>
@@ -510,13 +617,18 @@ export default function Panel() {
                       <Card key={item.id} title={item.chatMeta?.title || item.filename}>
                         <Stack gap="xs">
                           <Row justify="between" align="center">
-                            <Badge tone="neutral">
-                              {item.sourceKind === 'chat'
-                                ? t(loc, 'panel.badge.chat')
-                                : item.sourceKind === 'terminal'
-                                  ? t(loc, 'panel.badge.terminal')
-                                  : item.format.toUpperCase()}
-                            </Badge>
+                            <Row gap="xs" align="center">
+                              <Badge tone="neutral">
+                                {item.sourceKind === 'chat'
+                                  ? t(loc, 'panel.badge.chat')
+                                  : item.sourceKind === 'terminal'
+                                    ? t(loc, 'panel.badge.terminal')
+                                    : item.format.toUpperCase()}
+                              </Badge>
+                              {item.chatMeta?.hostName ? (
+                                <Badge tone="accent">{`@${item.chatMeta.hostName}`}</Badge>
+                              ) : null}
+                            </Row>
                             <RelativeTime at={item.createdAt} muted />
                           </Row>
                           <Code>{item.url}</Code>
