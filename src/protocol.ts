@@ -1,4 +1,4 @@
-// Panel <-> Worker typed contract for Intranet Share v0.6.0.
+// Panel <-> Worker typed contract for Intranet Share v0.6.1.
 import type { LanguageSetting, UiLocale } from './i18n'
 
 export type { LanguageSetting, UiLocale }
@@ -44,6 +44,7 @@ export interface RecentFileItem {
   hostId?: string
   hostName?: string
   sshHost?: string
+  workspace?: string
 }
 
 export interface LiveTerminalItem {
@@ -67,6 +68,7 @@ export interface ChatSessionItem {
   hostId?: string
   hostName?: string
   environmentId?: string
+  isActiveWorkspace?: boolean
 }
 
 export interface ShareState {

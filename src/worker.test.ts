@@ -268,6 +268,14 @@ test('pickInstalledPluginKey prefers enabled dev copy and matches any publisher 
     ]),
     'acme.intranet-share'
   )
+  assert.equal(
+    main.pickInstalledPluginKey([
+      { pluginKey: '--evil.intranet-share', status: 'running', isDev: true },
+      { pluginKey: 'bad&cmd.intranet-share', status: 'running', isDev: true },
+      { pluginKey: 'safe-org.intranet-share', status: 'running' }
+    ]),
+    'safe-org.intranet-share'
+  )
 })
 
 test('parseAgyTranscriptJsonl extracts full multi-turn conversation and strips wrapper tags', () => {
@@ -623,6 +631,58 @@ test('multi-host paired server discovery lists remote chats & terminals, routes 
   }
 })
 
+test('paired remote workspaces stay isolated from local disk and guide share.file to the Intranet Share custom editor', async () => {
+  main.setWorkerRuntimeOverrides({
+    async runOrcaJson(args) {
+      const command = args.slice(0, 2).join(' ')
+      if (command === 'host list') {
+        return {
+          ok: true,
+          result: {
+            hosts: [
+              { kind: 'local', id: 'local', name: 'LocalMac' },
+              { kind: 'environment', id: 'env-docs', name: 'Docs-Server', connected: true }
+            ]
+          }
+        }
+      }
+      if (command === 'environment list') return { ok: true, result: { environments: [{ id: 'env-docs', name: 'Docs-Server' }] } }
+      if (command === 'agent list' || command === 'terminal list' || command === 'worktree ps') {
+        return { ok: true, result: { agents: [], terminals: [], worktrees: [] } }
+      }
+      return null
+    }
+  })
+  const host = mockHost({
+    settings: { mode: 'builtin-lan', port: 0, advertisedHost: '127.0.0.1' },
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-docs', branch: 'main', displayName: 'remote-docs', terminals: [] },
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-docs', kind: 'worktree', name: 'remote-docs', path: '/srv/remote-docs', branch: 'main', hostId: 'runtime:env-docs' }
+        ],
+        truncated: false
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const state = await worker.request('share.state')
+    assert.equal(state.activeHost?.hostId, 'runtime:env-docs')
+    assert.deepEqual(state.recentFiles, [])
+    const result = await worker.request('share.file', {
+      filePath: '/srv/remote-docs/README.md',
+      hostId: 'runtime:env-docs',
+      copyUrl: false
+    })
+    assert.equal(result.ok, false)
+    assert.ok((result.error || '').includes('Intranet Share'))
+  } finally {
+    main.setWorkerRuntimeOverrides(null)
+    await worker.deactivate()
+  }
+})
+
 test('relative-path share.file on a paired remote host before share.state returns custom-editor guidance instead of touching local disk', async () => {
   main.setWorkerRuntimeOverrides({
     async runOrcaJson(args) {
@@ -684,7 +744,7 @@ test('relative-path share.file on a paired remote host before share.state return
   }
 })
 
-test('SSH host workspace lists & shares remote docs via SSH and enforces 10 MB limit without touching local disk', async () => {
+async function verifySshWorkspaceDocs(activeWorkspace: string): Promise<void> {
   const sshCalls: Array<{ target: string; cmd: string }> = []
   main.setWorkerRuntimeOverrides({
     async runOrcaJson(args) {
@@ -730,7 +790,7 @@ test('SSH host workspace lists & shares remote docs via SSH and enforces 10 MB l
     settings: { mode: 'builtin-lan', port: 0, advertisedHost: '127.0.0.1', folderGranularity: 'day' },
     results: {
       'workspace.readContext': {
-        workspaceId: 'ws-ssh-1',
+        workspaceId: activeWorkspace,
         branch: 'main',
         displayName: 'proj',
         terminals: []
@@ -744,6 +804,14 @@ test('SSH host workspace lists & shares remote docs via SSH and enforces 10 MB l
             path: '/home/dev/proj',
             branch: 'main',
             hostId: 'ssh:ssh-gpu'
+          },
+          {
+            id: 'ws-local-ssh',
+            kind: 'worktree',
+            name: 'local-docs',
+            path: '/tmp/intranet-share-missing-workspace',
+            branch: 'main',
+            hostId: 'local'
           }
         ],
         truncated: false
@@ -754,8 +822,7 @@ test('SSH host workspace lists & shares remote docs via SSH and enforces 10 MB l
 
   try {
     const st = await worker.request('share.state')
-    assert.equal(st.activeHost?.kind, 'ssh')
-    assert.equal(st.activeHost?.name, 'gpu-box')
+    assert.equal(st.activeHost?.kind, activeWorkspace === 'ws-ssh-1' ? 'ssh' : 'local')
     assert.equal(st.recentFiles.length, 1)
     assert.equal(st.recentFiles[0].relPath, 'docs/report.md')
     assert.equal(st.recentFiles[0].sshHost, 'gpu-box')
@@ -785,6 +852,436 @@ test('SSH host workspace lists & shares remote docs via SSH and enforces 10 MB l
     main.setWorkerRuntimeOverrides(null)
     await worker.deactivate()
   }
+}
+
+for (const activeWorkspace of ['ws-ssh-1', 'ws-local-ssh']) {
+  test(`SSH docs list and share with the 10 MB limit while ${activeWorkspace} is focused`, () => verifySshWorkspaceDocs(activeWorkspace))
+}
+
+test('offline SSH workspaces do not crowd out online SSH docs and failing SSH hosts are negative-cached until forceRefresh', async () => {
+  const sshCalls: string[] = []
+  let failFlakySsh = true
+
+  main.setWorkerRuntimeOverrides({
+    async runOrcaJson(args) {
+      const cmd = args.slice(0, 2).join(' ')
+      if (cmd === 'host list') {
+        return {
+          ok: true,
+          result: {
+            hosts: [
+              { kind: 'local', id: 'local', name: 'LocalMac' },
+              ...Array.from({ length: 7 }, (_, i) => ({
+                kind: 'ssh',
+                id: `ssh-off-${i}`,
+                name: `off-node-${i}`,
+                connected: false
+              })),
+              { kind: 'ssh', id: 'ssh-flaky', name: 'flaky-ssh', connected: true },
+              { kind: 'ssh', id: 'ssh-online', name: 'online-ssh', connected: true }
+            ]
+          }
+        }
+      }
+      if (cmd === 'environment list') return { ok: true, result: { environments: [] } }
+      if (cmd === 'agent list' || cmd === 'terminal list' || cmd === 'worktree ps') {
+        return { ok: true, result: { agents: [], terminals: [], worktrees: [] } }
+      }
+      return null
+    },
+    async runSshCommand(target) {
+      sshCalls.push(target)
+      if (target === 'online-ssh') {
+        return { ok: true, code: 0, stdout: '/srv/online-app/README.md\n', stderr: '' }
+      }
+      if (target === 'flaky-ssh' && !failFlakySsh) {
+        return { ok: true, code: 0, stdout: '/srv/f1/GUIDE.md\n', stderr: '' }
+      }
+      return { ok: false, code: 255, stdout: '', stderr: 'Connection timed out' }
+    }
+  })
+
+  const host = mockHost({
+    settings: { mode: 'builtin-lan', port: 0, advertisedHost: '127.0.0.1' },
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-local', branch: 'main', displayName: 'local', terminals: [] },
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-local', kind: 'worktree', name: 'local', path: '/tmp/intranet-share-missing-local', branch: 'main', hostId: 'local' },
+          // 7 offline SSH workspaces appear BEFORE the online SSH workspace
+          ...Array.from({ length: 7 }, (_, i) => ({
+            id: `ws-off-${i}`,
+            kind: 'worktree' as const,
+            name: `off-${i}`,
+            path: `/srv/off-${i}`,
+            branch: 'main',
+            hostId: `ssh:ssh-off-${i}`
+          })),
+          { id: 'ws-ssh-flaky-1', kind: 'worktree', name: 'flaky-1', path: '/srv/f1', branch: 'main', hostId: 'ssh:ssh-flaky' },
+          { id: 'ws-ssh-flaky-2', kind: 'worktree', name: 'flaky-2', path: '/srv/f2', branch: 'main', hostId: 'ssh:ssh-flaky' },
+          { id: 'ws-ssh-online', kind: 'worktree', name: 'online-app', path: '/srv/online-app', branch: 'main', hostId: 'ssh:ssh-online' }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    // Pass 1: 7 disconnected SSH workspaces are filtered BEFORE slice(0, 6), so online SSH workspace is discovered!
+    const st1 = await worker.request('share.state')
+    assert.ok(st1.recentFiles.some((f) => f.hostId === 'ssh:ssh-online' && f.relPath === 'README.md'))
+    assert.equal(sshCalls.some((t) => t.startsWith('off-node-')), false)
+
+    // Pass 2: flaky SSH host is negative-cached at host-level -> ZERO repeated calls for either flaky workspace!
+    const flakyCallsAfterPass1 = sshCalls.filter((t) => t === 'flaky-ssh').length
+    assert.ok(flakyCallsAfterPass1 >= 1)
+
+    await worker.request('share.state')
+    assert.equal(sshCalls.filter((t) => t === 'flaky-ssh').length, flakyCallsAfterPass1)
+
+    // Pass 3: explicit forceRefresh clears negative cache and recovers when SSH host comes back online!
+    failFlakySsh = false
+    const st3 = await worker.request('share.state', { forceRefresh: true })
+    assert.ok(sshCalls.filter((t) => t === 'flaky-ssh').length > flakyCallsAfterPass1)
+    assert.ok(st3.recentFiles.some((f) => f.hostId === 'ssh:ssh-flaky' && f.name === 'GUIDE.md'))
+  } finally {
+    main.setWorkerRuntimeOverrides(null)
+    await worker.deactivate()
+  }
+})
+
+test('share.file with an explicit local absolute path still reads local disk while focused on a paired remote workspace', async () => {
+  const fs = await import('node:fs/promises')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'intranet-local-abs-'))
+  const localDoc = path.join(tmpDir, 'local-note.md')
+  await fs.writeFile(localDoc, '# Local Note\n\nStill readable.\n', 'utf8')
+
+  main.setWorkerRuntimeOverrides({
+    async runOrcaJson(args) {
+      const cmd = args.slice(0, 2).join(' ')
+      if (cmd === 'host list') {
+        return {
+          ok: true,
+          result: {
+            hosts: [
+              { kind: 'local', id: 'local', name: 'LocalMac' },
+              { kind: 'environment', id: 'env-docs', name: 'Docs-Server', connected: true }
+            ]
+          }
+        }
+      }
+      if (cmd === 'environment list') return { ok: true, result: { environments: [] } }
+      if (cmd === 'agent list' || cmd === 'terminal list') return { ok: true, result: { agents: [], terminals: [] } }
+      return null
+    }
+  })
+
+  const host = mockHost({
+    settings: { mode: 'builtin-lan', port: 0, advertisedHost: '127.0.0.1' },
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-remote', branch: 'main', displayName: 'remote', terminals: [] },
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-remote', kind: 'worktree', name: 'remote', path: '/srv/remote-only', branch: 'main', hostId: 'runtime:env-docs' }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    const res = await worker.request('share.file', { filePath: localDoc, copyUrl: false })
+    assert.equal(res.ok, true)
+    assert.equal(await (await fetch(res.item!.rawUrl)).text(), '# Local Note\n\nStill readable.\n')
+  } finally {
+    main.setWorkerRuntimeOverrides(null)
+    await worker.deactivate()
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('discovers local and SSH Bot folder workspaces via worktree ps, lists Bot docs, and marks active Bot chats', async () => {
+  const fs = await import('node:fs/promises')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const tmpBotDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-bot-home-'))
+  await fs.writeFile(path.join(tmpBotDir, 'SOUL.md'), '# Ops Bot Soul\n\nHelps with LAN sharing.\n', 'utf8')
+
+  main.setWorkerRuntimeOverrides({
+    async runOrcaJson(args, opts) {
+      const cmd = args.slice(0, 2).join(' ')
+      if (cmd === 'host list') {
+        return {
+          ok: true,
+          result: {
+            hosts: [
+              { kind: 'local', id: 'local', name: 'LocalMac' },
+              { kind: 'ssh', id: 'ssh-bot', name: 'bot-ssh-box', connected: true }
+            ]
+          }
+        }
+      }
+      if (cmd === 'environment list') return { ok: true, result: { environments: [] } }
+      if (cmd === 'worktree ps' && opts?.environmentId === 'local') {
+        return {
+          ok: true,
+          result: {
+            worktrees: [
+              {
+                workspaceKind: 'folder-workspace',
+                worktreeId: 'folder:bot-local-1',
+                displayName: 'Ops Bot',
+                bot: 'Ops Bot',
+                botHome: true,
+                repo: 'Bots',
+                path: tmpBotDir,
+                hostId: 'local',
+                isActive: true,
+                address: { environment: 'local', worktree: 'folder:bot-local-1' }
+              },
+              {
+                workspaceKind: 'folder-workspace',
+                worktreeId: 'folder:bot-archived',
+                displayName: 'Archived Bot',
+                bot: 'Archived Bot',
+                botHome: true,
+                isArchived: true,
+                repo: 'Bots',
+                path: '/home/bot/.orca/bots/archived-bot',
+                hostId: 'ssh:ssh-bot',
+                address: { environment: 'local', worktree: 'folder:bot-archived' }
+              },
+              {
+                workspaceKind: 'folder-workspace',
+                worktreeId: 'folder:bot-remote-env',
+                displayName: 'Paired Env Bot',
+                bot: 'Paired Env Bot',
+                botHome: true,
+                repo: 'Bots',
+                path: '/srv/paired-bot',
+                hostId: 'local',
+                address: { environment: 'env-other', worktree: 'folder:bot-remote-env' }
+              },
+              {
+                workspaceKind: 'folder-workspace',
+                worktreeId: 'folder:bot-ssh-1',
+                displayName: 'SSH Bot',
+                bot: 'SSH Bot',
+                botHome: true,
+                repo: 'Bots',
+                path: '/home/bot/.orca/bots/ssh-bot',
+                hostId: 'ssh:ssh-bot',
+                address: { environment: 'local', worktree: 'folder:bot-ssh-1' }
+              }
+            ]
+          }
+        }
+      }
+      if (cmd === 'agent list' && opts?.environmentId === 'local') {
+        return {
+          ok: true,
+          result: {
+            agents: [
+              {
+                orcaSessionId: 'bot-sess-1',
+                kind: 'chat',
+                agent: 'codex',
+                state: 'done',
+                worktreeId: 'folder:bot-local-1',
+                workspace: 'Ops Bot',
+                hostId: 'local',
+                title: 'Ops Bot Home',
+                updatedAt: 5000
+              },
+              {
+                orcaSessionId: 'sibling-prefix-sess',
+                kind: 'chat',
+                agent: 'codex',
+                state: 'done',
+                worktreeId: `repo1::${tmpBotDir}-v2`,
+                workspace: 'ops-bot-v2',
+                hostId: 'local',
+                title: 'Sibling Prefix Chat',
+                updatedAt: 4500
+              },
+              {
+                orcaSessionId: 'other-sess-2',
+                kind: 'chat',
+                agent: 'codex',
+                state: 'done',
+                worktreeId: 'repo1::/tmp/other',
+                workspace: 'other',
+                hostId: 'local',
+                title: 'Unrelated Repo Chat',
+                updatedAt: 4000
+              }
+            ]
+          }
+        }
+      }
+      if (cmd === 'agent list' || cmd === 'terminal list') {
+        return { ok: true, result: { agents: [], terminals: [] } }
+      }
+      return null
+    },
+    async runSshCommand(_target, cmd) {
+      if (cmd.startsWith('find ')) {
+        return { ok: true, code: 0, stdout: '/home/bot/.orca/bots/ssh-bot/MEMORY.md\n', stderr: '' }
+      }
+      return { ok: true, code: 0, stdout: '# SSH Bot Memory\n', stderr: '' }
+    }
+  })
+
+  const host = mockHost({
+    settings: { mode: 'builtin-lan', port: 0, advertisedHost: '127.0.0.1' },
+    results: {
+      // Simulate workspace.list omitting Bot folder workspaces while readContext focuses the Bot
+      'workspace.readContext': {
+        workspaceId: 'folder:bot-local-1',
+        branch: '',
+        displayName: 'Ops Bot',
+        terminals: []
+      },
+      'workspace.list': { workspaces: [], truncated: false }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  try {
+    const st = await worker.request('share.state')
+    // Both local Bot doc and active SSH Bot doc are discovered; archived & non-local-env rows are skipped
+    const localBotDoc = st.recentFiles.find((f) => f.name === 'SOUL.md' && f.workspace === 'Ops Bot')
+    assert.ok(localBotDoc)
+    assert.ok(st.recentFiles.some((f) => f.name === 'MEMORY.md' && f.hostId === 'ssh:ssh-bot' && f.workspace === 'SSH Bot'))
+    assert.equal(st.recentFiles.some((f) => f.workspace === 'Archived Bot' || f.workspace === 'Paired Env Bot'), false)
+
+    // Active Bot chat is tagged `isActiveWorkspace: true`, sibling prefix path & unrelated chat are not
+    const botChat = st.chats.find((c) => c.sessionId === 'bot-sess-1')
+    const siblingChat = st.chats.find((c) => c.sessionId === 'sibling-prefix-sess')
+    const otherChat = st.chats.find((c) => c.sessionId === 'other-sess-2')
+    assert.equal(botChat?.isActiveWorkspace, true)
+    assert.equal(siblingChat?.isActiveWorkspace, undefined)
+    assert.equal(otherChat?.isActiveWorkspace, undefined)
+
+    // Sharing local Bot doc works directly
+    const shareRes = await worker.request('share.file', {
+      filePath: localBotDoc!.absPath,
+      copyUrl: false
+    })
+    assert.equal(shareRes.ok, true)
+    assert.equal(await (await fetch(shareRes.item!.rawUrl)).text(), '# Ops Bot Soul\n\nHelps with LAN sharing.\n')
+  } finally {
+    main.setWorkerRuntimeOverrides(null)
+    await worker.deactivate()
+    await fs.rm(tmpBotDir, { recursive: true, force: true })
+  }
+})
+
+test('findOrcaCli, buildCliSpawnSpec, and isPathWithinRoot handle Windows paths, spaces/parentheses, and cross-platform isolation safely', () => {
+  const winExec = 'C:\\Users\\Demo\\AppData\\Local\\Programs\\orca\\Orca.exe'
+  const winResourcesExe = 'C:\\Users\\Demo\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe'
+  const winResourcesCmd = 'C:\\Users\\Demo\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.cmd'
+
+  // Prefers resources\bin\orca.exe derived from execPath when present
+  assert.equal(
+    main.findOrcaCli({
+      platform: 'win32',
+      env: {},
+      execPath: winExec,
+      resourcesPath: '',
+      exists: (p) => p === winResourcesExe || p === winExec
+    }),
+    winResourcesExe
+  )
+
+  // Falls back to resources\bin\orca.cmd when only .cmd shim exists, never returning app-root Orca.exe
+  assert.equal(
+    main.findOrcaCli({
+      platform: 'win32',
+      env: {},
+      execPath: winExec,
+      resourcesPath: '',
+      exists: (p) => p === winResourcesCmd || p === winExec
+    }),
+    winResourcesCmd
+  )
+
+  // Skips execDir (even with forward slashes) and case-insensitive `path` env when scanning Windows PATH
+  const customBinCmd = 'D:\\Tools\\OrcaCli\\orca.cmd'
+  assert.equal(
+    main.findOrcaCli({
+      platform: 'win32',
+      env: {
+        ORCA_CLI_PATH: winExec,
+        path: 'C:/Users/Demo/AppData/Local/Programs/orca;D:\\Tools\\OrcaCli'
+      },
+      execPath: winExec,
+      resourcesPath: '',
+      exists: (p) =>
+        p === winExec ||
+        p === 'C:\\Users\\Demo\\AppData\\Local\\Programs\\orca\\orca.exe' ||
+        p === 'C:/Users/Demo/AppData/Local/Programs/orca\\orca.exe' ||
+        p === customBinCmd
+    }),
+    customBinCmd
+  )
+
+  // Fallback when nothing is found on Windows is 'orca.cmd' (never 'orca.exe' which would resolve app-root Orca.exe)
+  assert.equal(
+    main.findOrcaCli({
+      platform: 'win32',
+      env: {},
+      execPath: winExec,
+      resourcesPath: '',
+      exists: () => false
+    }),
+    'orca.cmd'
+  )
+
+  // Wraps Windows .cmd shims via cmd.exe /d /s /c with verbatim outer quoting (handles spaces, (), ;, =, COMSPEC casing)
+  const progFilesX86Cmd = 'C:\\Program Files (x86)\\Orca\\resources\\bin\\orca.cmd'
+  assert.deepEqual(
+    main.buildCliSpawnSpec(
+      progFilesX86Cmd,
+      ['agent', 'list', '--environment', 'Build Server', '--tag', 'a=b', '--json'],
+      'win32',
+      { COMSPEC: 'C:\\Windows\\System32\\cmd.exe' }
+    ),
+    {
+      command: 'C:\\Windows\\System32\\cmd.exe',
+      args: [
+        '/d',
+        '/s',
+        '/c',
+        `"${`"${progFilesX86Cmd}"`} agent list --environment "Build Server" --tag "a=b" --json"`
+      ],
+      windowsVerbatimArguments: true
+    }
+  )
+  assert.deepEqual(
+    main.buildCliSpawnSpec(winResourcesExe, ['host', 'list', '--json'], 'win32', {}),
+    { command: winResourcesExe, args: ['host', 'list', '--json'] }
+  )
+
+  // Rejects Windows cmd.exe shell injection metacharacters and parentheses in args when invoking .cmd shims
+  assert.throws(() =>
+    main.buildCliSpawnSpec(winResourcesCmd, ['agent', 'read', 'id&calc.exe', '--json'], 'win32', {})
+  )
+  assert.throws(() =>
+    main.buildCliSpawnSpec(winResourcesCmd, ['agent', 'list', '--environment', 'env)bad', '--json'], 'win32', {})
+  )
+
+  // Cross-platform isPathWithinRoot rejects Windows paths against POSIX remote roots and drive-relative paths
+  assert.equal(main.isPathWithinRoot('/srv/remote-repo', 'C:\\Users\\Demo\\local-note.md'), false)
+  assert.equal(main.isPathWithinRoot('C:\\work\\repo', '/srv/remote-repo/README.md'), false)
+  assert.equal(main.isPathWithinRoot('C:\\work\\repo', 'D:foo.md'), false)
+  assert.equal(main.isPathWithinRoot('/srv/remote-repo', '/srv/remote-repo/docs/guide.md'), true)
+  assert.equal(main.isPathWithinRoot('/srv/remote-repo', '/srv/remote-repo/../secret.md'), false)
+  assert.equal(main.isPathWithinRoot('C:\\work\\repo', 'C:\\work\\repo\\docs\\guide.md'), true)
 })
 
 test('share.text accepts sourceKind=file for documents shared from the custom editor', async () => {

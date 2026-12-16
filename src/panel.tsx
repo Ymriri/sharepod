@@ -41,7 +41,10 @@ import type {
 
 const state = atom<ShareState | null>(null)
 const chatQuery = atom('')
-const hostFilter = atom('all')
+const docQuery = atom('')
+const hostFilter = atom('auto')
+const showAllChats = atom(false)
+const showAllDocs = atom(false)
 const customGroup = atom('')
 const sessionIdInput = atom('')
 const tokenInput = atom('')
@@ -50,6 +53,9 @@ const draft = atom('')
 const busy = atom(false)
 const lastItem = atom<ShareRecord | null>(null)
 const notice = atom<{ tone: 'success' | 'danger' | 'neutral'; text: string } | null>(null)
+
+const DEFAULT_VISIBLE_CHATS = 8
+const DEFAULT_VISIBLE_DOCS = 8
 
 let panelSignal: AbortSignal | undefined
 let refreshInFlight: Promise<void> | null = null
@@ -254,11 +260,23 @@ async function handleClearToken(): Promise<void> {
   }
 }
 
-function resolveEffectiveHostFilter(st: ShareState | null, rawFilter: string): string {
-  if (!rawFilter || rawFilter === 'all') return 'all'
+function resolveEffectiveChatScope(st: ShareState | null, rawFilter: string): string {
   const chats = st?.chats || []
+  const hasActiveWorkspaceChats = chats.some((c) => c.isActiveWorkspace === true)
   const distinctHosts = new Set(chats.map((c) => c.hostId || 'local'))
-  return distinctHosts.size > 1 && distinctHosts.has(rawFilter) ? rawFilter : 'all'
+  if (!rawFilter || rawFilter === 'auto') {
+    return hasActiveWorkspaceChats ? 'workspace' : 'all'
+  }
+  if (rawFilter === 'workspace') {
+    return hasActiveWorkspaceChats ? 'workspace' : 'all'
+  }
+  if (rawFilter === 'all') return 'all'
+  return distinctHosts.size > 1 && distinctHosts.has(rawFilter) ? rawFilter : hasActiveWorkspaceChats ? 'workspace' : 'all'
+}
+
+function resolveEffectiveHostFilter(st: ShareState | null, rawFilter: string): string {
+  const scope = resolveEffectiveChatScope(st, rawFilter)
+  return scope === 'all' || scope === 'workspace' ? 'all' : scope
 }
 
 async function handleShareSessionId(): Promise<void> {
@@ -303,8 +321,9 @@ export default function Panel() {
   const activeHost = st?.activeHost
   const isRemoteActive = Boolean(activeHost && activeHost.kind !== 'local')
 
-  // Build host filter options whenever sessions span multiple hosts
+  // Build chat scope / host filter options: default to Current Workspace when active workspace has chats
   const hostNameById = new Map<string, string>((st?.hosts || []).map((h) => [h.hostId, h.name]))
+  const activeWorkspaceChatsCount = chats.filter((c) => c.isActiveWorkspace === true).length
   const chatHostCounts = new Map<string, { label: string; count: number }>()
   for (const c of chats) {
     const hid = c.hostId || 'local'
@@ -317,19 +336,35 @@ export default function Panel() {
     }
   }
   const hasMultipleChatHosts = chatHostCounts.size > 1
-  const effectiveHostFilter = resolveEffectiveHostFilter(st, read(hostFilter))
+  const showChatScopePicker =
+    hasMultipleChatHosts || (activeWorkspaceChatsCount > 0 && activeWorkspaceChatsCount < chats.length)
+  const effectiveChatScope = resolveEffectiveChatScope(st, read(hostFilter))
 
   const hostFilterOptions = [
-    { value: 'all', label: t(loc, 'panel.hostFilterAll', { count: chats.length }) },
-    ...Array.from(chatHostCounts.entries()).map(([hid, info]) => ({
-      value: hid,
-      label: `${info.label} (${info.count})`
-    }))
+    ...(activeWorkspaceChatsCount > 0
+      ? [{ value: 'workspace', label: t(loc, 'panel.chatScopeWorkspace', { count: activeWorkspaceChatsCount }) }]
+      : []),
+    {
+      value: 'all',
+      label: t(loc, hasMultipleChatHosts ? 'panel.hostFilterAll' : 'panel.chatScopeAllWorkspaces', {
+        count: chats.length
+      })
+    },
+    ...(hasMultipleChatHosts
+      ? Array.from(chatHostCounts.entries()).map(([hid, info]) => ({
+          value: hid,
+          label: `${info.label} (${info.count})`
+        }))
+      : [])
   ]
 
   const q = read(chatQuery).trim().toLowerCase()
   const filteredChats = chats.filter((c) => {
-    if (effectiveHostFilter !== 'all' && (c.hostId || 'local') !== effectiveHostFilter) {
+    // Searching from Current Workspace scope searches across all loaded chats so other workspaces are never hidden
+    if (!q && effectiveChatScope === 'workspace' && c.isActiveWorkspace !== true) {
+      return false
+    }
+    if (effectiveChatScope !== 'all' && effectiveChatScope !== 'workspace' && (c.hostId || 'local') !== effectiveChatScope) {
       return false
     }
     if (!q) return true
@@ -340,7 +375,22 @@ export default function Panel() {
       (c.hostName || '').toLowerCase().includes(q)
     )
   })
+  const chatsExpanded = read(showAllChats)
+  const visibleChats = q || chatsExpanded ? filteredChats : filteredChats.slice(0, DEFAULT_VISIBLE_CHATS)
+
   const recentFiles = st?.recentFiles || []
+  const dq = read(docQuery).trim().toLowerCase()
+  const filteredFiles = dq
+    ? recentFiles.filter(
+        (f) =>
+          f.name.toLowerCase().includes(dq) ||
+          f.relPath.toLowerCase().includes(dq) ||
+          (f.workspace || '').toLowerCase().includes(dq) ||
+          (f.hostName || '').toLowerCase().includes(dq)
+      )
+    : recentFiles
+  const docsExpanded = read(showAllDocs)
+  const visibleFiles = dq || docsExpanded ? filteredFiles : filteredFiles.slice(0, DEFAULT_VISIBLE_DOCS)
   const terminals = st?.terminals || []
   const folderLabel = st?.defaultFolder || t(loc, 'panel.defaultFolderFallback')
   const modeLabel = !st
@@ -415,15 +465,18 @@ export default function Panel() {
       )}
 
       {chats.length > 0 && (
-        <Collapsible title={t(loc, 'panel.chatsTitle', { count: chats.length })} defaultOpen>
+        <Collapsible title={t(loc, 'panel.chatsTitle', { count: filteredChats.length })} defaultOpen>
           <Stack gap="xs">
-            {hasMultipleChatHosts && (
+            {showChatScopePicker && (
               <Select
                 label={t(loc, 'panel.hostFilterLabel')}
                 labelHidden
-                value={effectiveHostFilter}
+                value={effectiveChatScope}
                 options={hostFilterOptions}
-                onChange={(v) => set(hostFilter, v)}
+                onChange={(v) => {
+                  set(hostFilter, v)
+                  set(showAllChats, false)
+                }}
               />
             )}
             <Input
@@ -435,9 +488,9 @@ export default function Panel() {
               onChange={(v) => set(chatQuery, v)}
             />
             <Box maxHeight={240} scroll="y" border radius="sm" padding="xs">
-              {filteredChats.length > 0 ? (
+              {visibleChats.length > 0 ? (
                 <List label={t(loc, 'panel.chatsListLabel')}>
-                  {filteredChats.map((c) => {
+                  {visibleChats.map((c) => {
                     const remoteSuffix =
                       c.hostId && c.hostId !== 'local' && c.hostName ? ` · @${c.hostName}` : ''
                     return (
@@ -458,38 +511,73 @@ export default function Panel() {
                 </Text>
               )}
             </Box>
+            {!q && filteredChats.length > DEFAULT_VISIBLE_CHATS && (
+              <Button size="xs" variant="ghost" onPress={() => set(showAllChats, !chatsExpanded)}>
+                {chatsExpanded
+                  ? t(loc, 'panel.showLessItems')
+                  : t(loc, 'panel.showMoreItems', { count: filteredChats.length })}
+              </Button>
+            )}
           </Stack>
         </Collapsible>
       )}
 
-      {recentFiles.length > 0 ? (
-        <Collapsible title={t(loc, 'panel.recentFilesTitle', { count: recentFiles.length })}>
-          <Box maxHeight={200} scroll="y" border radius="sm" padding="xs">
-            <List label={t(loc, 'panel.recentFilesListLabel')}>
-              {recentFiles.map((f) => {
-                const remoteSuffix =
-                  f.hostId && f.hostId !== 'local' && f.hostName ? ` · @${f.hostName}` : ''
-                return (
-                  <ListItem
-                    key={`${f.hostId || 'local'}:${f.absPath}`}
-                    icon="file-text"
-                    title={f.name}
-                    description={`${f.relPath}${remoteSuffix}`}
-                    disabled={isBusy}
-                    onPress={() => handleShareFile(f)}
-                  />
-                )
-              })}
-            </List>
-          </Box>
+      {recentFiles.length > 0 && (
+        <Collapsible title={t(loc, 'panel.recentFilesTitle', { count: filteredFiles.length })}>
+          <Stack gap="xs">
+            {recentFiles.length > 5 && (
+              <Input
+                label={t(loc, 'panel.searchDocsLabel')}
+                labelHidden
+                type="search"
+                placeholder={t(loc, 'panel.searchDocsPlaceholder')}
+                value={read(docQuery)}
+                onChange={(v) => set(docQuery, v)}
+              />
+            )}
+            <Box maxHeight={200} scroll="y" border radius="sm" padding="xs">
+              {visibleFiles.length > 0 ? (
+                <List label={t(loc, 'panel.recentFilesListLabel')}>
+                  {visibleFiles.map((f) => {
+                    const wsSuffix = f.workspace ? ` · ${f.workspace}` : ''
+                    const remoteSuffix =
+                      f.hostId && f.hostId !== 'local' && f.hostName ? ` · @${f.hostName}` : ''
+                    return (
+                      <ListItem
+                        key={`${f.hostId || 'local'}:${f.absPath}`}
+                        icon="file-text"
+                        title={f.name}
+                        description={`${f.relPath}${wsSuffix}${remoteSuffix}`}
+                        disabled={isBusy}
+                        onPress={() => handleShareFile(f)}
+                      />
+                    )
+                  })}
+                </List>
+              ) : (
+                <Text muted size="xs">
+                  {t(loc, 'panel.noMatchingDocs')}
+                </Text>
+              )}
+            </Box>
+            {!dq && filteredFiles.length > DEFAULT_VISIBLE_DOCS && (
+              <Button size="xs" variant="ghost" onPress={() => set(showAllDocs, !docsExpanded)}>
+                {docsExpanded
+                  ? t(loc, 'panel.showLessItems')
+                  : t(loc, 'panel.showMoreItems', { count: filteredFiles.length })}
+              </Button>
+            )}
+          </Stack>
         </Collapsible>
-      ) : isRemoteActive && activeHost ? (
+      )}
+
+      {isRemoteActive && activeHost && !recentFiles.some((f) => f.hostId === activeHost.hostId) && (
         <Callout tone="neutral" icon="file-text" title={t(loc, 'panel.remoteDocsTitle')}>
           <Text muted size="xs">
             {t(loc, 'panel.remoteDocsHint', { host: activeHost.name })}
           </Text>
         </Callout>
-      ) : null}
+      )}
 
       {terminals.length > 0 && (
         <Collapsible title={t(loc, 'panel.terminalsTitle', { count: terminals.length })}>

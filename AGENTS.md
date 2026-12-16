@@ -2,7 +2,7 @@
 
 ## Project Purpose
 
-`orca-intranet-share` (`intranet-share`, currently `v0.6.0`) is a **standalone, zero-dependency, zero-cloud Orca plugin** for sharing conversations, snippets, terminal output, and local or remote-host Markdown/HTML files over an **air-gapped intranet**.
+`orca-intranet-share` (`intranet-share`, currently `v0.6.1`) is a **standalone, zero-dependency, zero-cloud Orca plugin** for sharing conversations, snippets, terminal output, and local or remote-host Markdown/HTML files over an **air-gapped intranet**.
 
 It replaces Orca's cloud-only `orca artifacts share` inside isolated LANs with two completely decoupled modes:
 1. **Default `builtin-lan` mode**: Runs a lightweight `node:http` server inside the plugin worker (`0.0.0.0:17890` by default) serving styled offline HTML pages (zero external CDN), raw text, and file downloads.
@@ -24,10 +24,10 @@ orca-intranet-share/
     ├── i18n.ts             # Zero-dependency EN (native default) / ZH localization following Orca's `env.locale`
     ├── protocol.ts         # Shared panel/editor <-> worker typed RPC & event contract
     ├── hosts.ts            # Pure multi-host (local / paired runtime / SSH) discovery, routing & safe SSH helpers
-    ├── worker.ts           # Trusted worker: LAN HTTP server, dedup, clipboard, multi-host chat/file/terminal exporters, commands
+    ├── worker.ts           # Trusted worker: LAN HTTP server, dedup, clipboard, multi-host chat/file/terminal/Bot exporters, commands
     ├── renderer.ts         # Pure offline zero-CDN HTML renderer (styled Chat thread UI, Markdown doc, index)
     ├── doc-share-editor.ts # Optional Custom Editor view ("Intranet Share") for open .md/.html docs across local & remote hosts
-    ├── panel.tsx           # Orca Components sidebar UI (multi-host filter, collapsible & scrollable lists, search, auto i18n)
+    ├── panel.tsx           # Orca Components sidebar UI (workspace-first chat scope, multi-host filter, pagination, search, auto i18n)
     ├── panel.check.ts      # `orca plugin check` visual/schema render scenarios
     ├── hosts.test.ts       # Multi-host discovery, routing & SSH sanitization tests
     ├── doc-share-editor.test.ts # Custom editor format/filename detection & mockEditorHost sync tests

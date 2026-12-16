@@ -36,6 +36,16 @@ import type {
 } from './protocol'
 import { renderChatPage, renderIndexPage, renderSharePage } from './renderer'
 
+interface WorkspaceItem {
+  id: string
+  name: string
+  path: string
+  hostId: string | null
+  selector?: string
+  isBot?: boolean
+  isActive?: boolean
+}
+
 interface StoredShare extends ShareRecord {
   content?: string
   turns?: ChatTurn[]
@@ -102,6 +112,29 @@ export function setWorkerRuntimeOverrides(overrides: WorkerRuntimeOverrides | nu
   pairedNegativeCache.clear()
 }
 
+function isNegativeCached(cache: Map<string, number>, key: string, ttlMs: number, now = Date.now()): boolean {
+  const failedAt = cache.get(key)
+  return Boolean(failedAt && now - failedAt < ttlMs)
+}
+
+export function isPathWithinRoot(root: string, filePath: string): boolean {
+  if (!root || !filePath || /[\0\r\n]/.test(filePath)) return false
+  const rootIsWin = /^[a-z]:[\\/]|^\\\\/i.test(root)
+  const fileIsWin = /^[a-z]:[\\/]|^\\\\/i.test(filePath)
+  if (rootIsWin !== fileIsWin) return false
+  const paths = rootIsWin ? path.win32 : path.posix
+  if (!paths.isAbsolute(filePath)) return false
+  const rel = paths.relative(root, filePath)
+  return Boolean(rel && rel !== '.' && rel !== '..' && !rel.startsWith(`..${paths.sep}`) && !paths.isAbsolute(rel))
+}
+
+function isSshHostEligibleForDocScan(host: HostInfo, now = Date.now()): boolean {
+  if (host.kind !== 'ssh' || host.connected === false) return false
+  const sshTarget = sanitizeSshTarget(host.name)
+  if (!sshTarget) return false
+  return !isNegativeCached(sshNegativeCache, `host:${sshTarget}`, SSH_NEGATIVE_CACHE_MS, now)
+}
+
 function contentSha256(content: string): string {
   const normalized = String(content || '').replace(/\r\n/g, '\n').trim()
   return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex')
@@ -141,7 +174,7 @@ function readSystemClipboard(locale: UiLocale): { ok: boolean; text: string; err
     process.platform === 'darwin'
       ? [['pbpaste', []]]
       : process.platform === 'win32'
-        ? [['powershell', ['-NoProfile', '-Command', 'Get-Clipboard -Raw']]]
+        ? [['powershell', ['-NoProfile', '-Command', '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw']]]
         : [
             ['wl-paste', ['-n', '--primary']],
             ['xclip', ['-selection', 'primary', '-o']],
@@ -151,7 +184,7 @@ function readSystemClipboard(locale: UiLocale): { ok: boolean; text: string; err
           ]
   let sawEmptySuccess = false
   for (const [cmd, args] of cmds) {
-    const res = spawnSync(cmd, args, { encoding: 'utf8', timeout: 3000 })
+    const res = spawnSync(cmd, args, { encoding: 'utf8', timeout: 3000, windowsHide: true })
     if (!res.error && res.status === 0) {
       const stdout = res.stdout || ''
       if (stdout.trim()) return { ok: true, text: stdout }
@@ -174,7 +207,7 @@ function writeSystemClipboard(text: string, locale: UiLocale): { ok: boolean; er
             ['xsel', ['--clipboard', '--input']]
           ]
   for (const [cmd, args] of cmds) {
-    const res = spawnSync(cmd, args, { input: text, encoding: 'utf8', timeout: 3000 })
+    const res = spawnSync(cmd, args, { input: text, encoding: 'utf8', timeout: 3000, windowsHide: true })
     if (!res.error && res.status === 0) {
       return { ok: true }
     }
@@ -288,7 +321,7 @@ function stripContent(items: StoredShare[]): ShareRecord[] {
   return items.map(({ content: _c, turns: _t, ...rest }) => rest)
 }
 
-async function scanRecentFiles(rootDir: string, limit = 10): Promise<RecentFileItem[]> {
+async function scanRecentFiles(rootDir: string, limit = 10, workspaceLabel?: string): Promise<RecentFileItem[]> {
   const found: RecentFileItem[] = []
   async function walk(dir: string, depth: number): Promise<void> {
     if (depth > 4 || found.length > 200) return
@@ -311,7 +344,8 @@ async function scanRecentFiles(rootDir: string, limit = 10): Promise<RecentFileI
             absPath: full,
             name: ent.name,
             updatedAt: st.mtimeMs,
-            hostId: 'local'
+            hostId: 'local',
+            ...(workspaceLabel ? { workspace: workspaceLabel } : {})
           })
         } catch {
           // Ignore unreadable files
@@ -324,26 +358,120 @@ async function scanRecentFiles(rootDir: string, limit = 10): Promise<RecentFileI
   return found.slice(0, limit)
 }
 
-export function findOrcaCli(): string {
-  const binName = process.platform === 'win32' ? 'orca.exe' : 'orca'
-  const candidates: string[] = []
-  if (process.env.ORCA_CLI_COMMAND) candidates.push(process.env.ORCA_CLI_COMMAND)
-  if (process.env.ORCA_CLI_PATH) candidates.push(process.env.ORCA_CLI_PATH)
-  if (process.env.ORCA_CLI_BIN_DIR) candidates.push(path.join(process.env.ORCA_CLI_BIN_DIR, binName))
-  const resources = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
-  if (resources) candidates.push(path.join(resources, 'bin', binName))
-  const appMatch = /^(.*?\.app)\//.exec(process.execPath)
-  if (appMatch) candidates.push(path.join(appMatch[1], 'Contents', 'Resources', 'bin', 'orca'))
-  if (process.platform === 'darwin') {
-    candidates.push('/Applications/Orca.app/Contents/Resources/bin/orca')
+function getEnvIgnoreCase(env: NodeJS.ProcessEnv, name: string): string {
+  const direct = env[name]
+  if (typeof direct === 'string' && direct) return direct
+  const lower = name.toLowerCase()
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower && typeof v === 'string' && v) return v
   }
-  if (process.platform !== 'win32') {
-    candidates.push('/usr/local/bin/orca')
+  return ''
+}
+
+function normalizeWinComparePath(p: string): string {
+  return path.win32.normalize(p).replace(/\\+$/, '').toLowerCase()
+}
+
+export function findOrcaCli(opts?: {
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  execPath?: string
+  resourcesPath?: string
+  exists?: (filePath: string) => boolean
+}): string {
+  const platform = opts?.platform ?? process.platform
+  const env = opts?.env ?? process.env
+  const execPath = opts?.execPath ?? process.execPath
+  const resources = opts?.resourcesPath ?? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+  const exists = opts?.exists ?? existsSync
+  const pathApi = platform === 'win32' ? path.win32 : path.posix
+  const binNames = platform === 'win32' ? ['orca.exe', 'orca.cmd', 'orca.bat'] : ['orca']
+  const candidates: string[] = []
+
+  const cliCommand = getEnvIgnoreCase(env, 'ORCA_CLI_COMMAND')
+  const cliPath = getEnvIgnoreCase(env, 'ORCA_CLI_PATH')
+  const cliBinDir = getEnvIgnoreCase(env, 'ORCA_CLI_BIN_DIR')
+  if (cliCommand) candidates.push(cliCommand)
+  if (cliPath) candidates.push(cliPath)
+  if (cliBinDir) {
+    for (const binName of binNames) candidates.push(pathApi.join(cliBinDir, binName))
+  }
+  if (resources) {
+    for (const binName of binNames) candidates.push(pathApi.join(resources, 'bin', binName))
+  }
+  // Derive <installDir>/resources/bin/orca(.exe|.cmd) from Electron execPath (Windows/Linux workers where resourcesPath may be unset)
+  const execDir = execPath ? pathApi.dirname(execPath) : ''
+  const normWinExecPath = platform === 'win32' && execPath ? normalizeWinComparePath(execPath) : ''
+  const normWinExecDir = platform === 'win32' && execDir ? normalizeWinComparePath(execDir) : ''
+  if (execDir) {
+    for (const binName of binNames) {
+      candidates.push(pathApi.join(execDir, 'resources', 'bin', binName))
+      candidates.push(pathApi.join(execDir, 'bin', binName))
+    }
+    const appMatch = /^(.*?\.app)\//.exec(execPath)
+    if (appMatch) candidates.push(path.posix.join(appMatch[1], 'Contents', 'Resources', 'bin', 'orca'))
+  }
+  if (platform === 'darwin') {
+    candidates.push('/Applications/Orca.app/Contents/Resources/bin/orca')
+  } else if (platform === 'win32') {
+    const localAppData = getEnvIgnoreCase(env, 'LOCALAPPDATA')
+    if (localAppData) {
+      for (const binName of binNames) {
+        candidates.push(pathApi.join(localAppData, 'Programs', 'orca', 'resources', 'bin', binName))
+        candidates.push(pathApi.join(localAppData, 'orca', 'bin', binName))
+      }
+    }
+    const programFiles = getEnvIgnoreCase(env, 'ProgramFiles')
+    if (programFiles) {
+      for (const binName of binNames) {
+        candidates.push(pathApi.join(programFiles, 'orca', 'resources', 'bin', binName))
+        candidates.push(pathApi.join(programFiles, 'Orca', 'resources', 'bin', binName))
+      }
+    }
+    // Search PATH entries on Windows while skipping execDir so we never accidentally invoke the Electron GUI binary Orca.exe
+    const rawPath = getEnvIgnoreCase(env, 'PATH')
+    for (const entry of rawPath.split(';')) {
+      const dir = entry.trim().replace(/^"|"$/g, '')
+      if (!dir) continue
+      if (normWinExecDir && normalizeWinComparePath(dir) === normWinExecDir) continue
+      for (const binName of binNames) {
+        candidates.push(pathApi.join(dir, binName))
+      }
+    }
+  } else {
+    candidates.push('/usr/local/bin/orca-ide', '/usr/local/bin/orca')
   }
   for (const c of candidates) {
-    if (c && existsSync(c)) return c
+    if (!c) continue
+    if (normWinExecPath && normalizeWinComparePath(c) === normWinExecPath) continue
+    if (exists(c)) return c
   }
-  return 'orca'
+  // Never fall back to bare 'orca.exe' on Windows because CreateProcess searches execDir first and would hit Orca.exe
+  return platform === 'win32' ? 'orca.cmd' : 'orca'
+}
+
+export function buildCliSpawnSpec(
+  cli: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env
+): { command: string; args: string[]; windowsVerbatimArguments?: boolean } {
+  if (platform === 'win32' && /\.(cmd|bat)$/i.test(cli)) {
+    const unsafeCli = /[\u0000\r\n&|<>^%!"]/
+    const unsafeArg = /[\u0000\r\n&|<>^%!"()]/
+    if (unsafeCli.test(cli) || args.some((a) => unsafeArg.test(a))) {
+      throw new Error('Unsafe argument for Windows batch CLI invocation')
+    }
+    const quoteWinArg = (s: string) => (/[\s;,=()]/.test(s) ? `"${s.replace(/(\\+)$/, '$1$1')}"` : s)
+    const cmdLine = [quoteWinArg(cli), ...args.map(quoteWinArg)].join(' ')
+    return {
+      command: getEnvIgnoreCase(env, 'ComSpec') || 'cmd.exe',
+      // /s strips exactly the outer quote pair so inner quotes around paths/args with spaces or () stay intact
+      args: ['/d', '/s', '/c', `"${cmdLine}"`],
+      windowsVerbatimArguments: true
+    }
+  }
+  return { command: cli, args }
 }
 
 function runOrcaJsonAsync(
@@ -361,15 +489,25 @@ function runOrcaJsonAsync(
     finalArgs.push('--environment', cleanEnv)
   }
   finalArgs.push('--json')
+  const cleanEnv = buildCleanOrcaEnv()
+  let spec: { command: string; args: string[]; windowsVerbatimArguments?: boolean }
+  try {
+    spec = buildCliSpawnSpec(findOrcaCli(), finalArgs, process.platform, cleanEnv)
+  } catch {
+    return Promise.resolve(null)
+  }
   return new Promise((resolve) => {
     execFile(
-      findOrcaCli(),
-      finalArgs,
+      spec.command,
+      spec.args,
       {
         encoding: 'utf8',
         timeout,
         maxBuffer: 20 * 1024 * 1024,
-        env: buildCleanOrcaEnv()
+        cwd: os.tmpdir(),
+        windowsHide: true,
+        ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        env: cleanEnv
       },
       (err, stdout) => {
         if (err || !stdout) {
@@ -403,7 +541,7 @@ function runSshCommandAsync(
     execFile(
       'ssh',
       ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3', '-T', '--', cleanTarget, remoteCommand],
-      { encoding: 'utf8', timeout: timeoutMs, maxBuffer: MAX_FILE_BYTES + 1024 * 1024 },
+      { encoding: 'utf8', timeout: timeoutMs, maxBuffer: MAX_FILE_BYTES + 1024 * 1024, windowsHide: true },
       (err, stdout, stderr) => {
         const errCode =
           err && typeof (err as { code?: unknown }).code === 'number'
@@ -430,9 +568,13 @@ async function scanRemoteSshRecentFiles(
   if (!rootDir || host.connected === false) return []
   const sshTarget = sanitizeSshTarget(host.name)
   if (!sshTarget) return []
+  const hostCacheKey = `host:${sshTarget}`
   const cacheKey = `${sshTarget}::${rootDir}`
-  const failedAt = sshNegativeCache.get(cacheKey)
-  if (failedAt && Date.now() - failedAt < SSH_NEGATIVE_CACHE_MS) {
+  const now = Date.now()
+  if (
+    isNegativeCached(sshNegativeCache, hostCacheKey, SSH_NEGATIVE_CACHE_MS, now) ||
+    isNegativeCached(sshNegativeCache, cacheKey, SSH_NEGATIVE_CACHE_MS, now)
+  ) {
     return []
   }
   let cmd: string
@@ -443,10 +585,13 @@ async function scanRemoteSshRecentFiles(
   }
   const res = await runSshCommandAsync(sshTarget, cmd, 3000)
   if (!res.ok) {
-    sshNegativeCache.set(cacheKey, Date.now())
+    const failedAt = Date.now()
+    sshNegativeCache.set(cacheKey, failedAt)
+    sshNegativeCache.set(hostCacheKey, failedAt)
     return []
   }
   sshNegativeCache.delete(cacheKey)
+  sshNegativeCache.delete(hostCacheKey)
   return parseSshFindDocsOutput(res.stdout, rootDir, host, sshTarget, limit)
 }
 
@@ -456,7 +601,10 @@ export function pickInstalledPluginKey(
 ): string | undefined {
   const mine = plugins.filter(
     (p): p is { pluginKey: string; isDev?: boolean; status?: string } =>
-      typeof p?.pluginKey === 'string' && p.pluginKey.endsWith(`.${pluginId}`)
+      typeof p?.pluginKey === 'string' &&
+      !p.pluginKey.startsWith('-') &&
+      /^[A-Za-z0-9._-]+$/.test(p.pluginKey) &&
+      p.pluginKey.endsWith(`.${pluginId}`)
   )
   return (
     mine.find((p) => p.isDev === true && p.status !== 'disabled') ??
@@ -472,23 +620,138 @@ function extractOmittedHostIds(parsed: Record<string, unknown> | null): string[]
   return hostScope.omittedHostIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
 }
 
+function parseWorktreePsWorkspaces(
+  parsed: Record<string, unknown> | null,
+  environmentId = 'local'
+): WorkspaceItem[] {
+  const rows = (parsed?.result as { worktrees?: unknown } | undefined)?.worktrees
+  if (!Array.isArray(rows)) return []
+  const isPaired = environmentId !== 'local'
+  const out: WorkspaceItem[] = []
+  for (const raw of rows) {
+    if (!raw || typeof raw !== 'object') continue
+    const row = raw as Record<string, unknown>
+    if (row.isArchived === true) continue
+    const wsPath = typeof row.path === 'string' ? row.path.trim() : ''
+    const worktreeId =
+      (typeof row.worktreeId === 'string' && row.worktreeId.trim()) ||
+      (typeof row.id === 'string' && row.id.trim()) ||
+      ''
+    if (!wsPath || !worktreeId) continue
+    const address = row.address && typeof row.address === 'object' ? (row.address as Record<string, unknown>) : null
+    const selector =
+      (typeof address?.worktree === 'string' && address.worktree.trim()) ||
+      (worktreeId.startsWith('folder:') ? worktreeId : undefined)
+    const addressEnv = typeof address?.environment === 'string' ? address.environment.trim() : ''
+    const rawHostId = typeof row.hostId === 'string' ? row.hostId.trim() : 'local'
+    const hostId = isPaired
+      ? `runtime:${environmentId}`
+      : addressEnv && addressEnv !== 'local'
+        ? parseWorkspaceHostId(`runtime:${addressEnv}`).hostId
+        : parseWorkspaceHostId(rawHostId).hostId
+    const isBot = Boolean(row.bot || row.botHome === true || String(row.repo || '').toLowerCase() === 'bots')
+    const name =
+      (typeof row.bot === 'string' && row.bot.trim()) ||
+      (typeof row.displayName === 'string' && row.displayName.trim()) ||
+      path.posix.basename(wsPath.replace(/\\/g, '/')) ||
+      worktreeId
+    out.push({
+      id: worktreeId,
+      name,
+      path: wsPath,
+      hostId,
+      ...(selector ? { selector } : {}),
+      ...(isBot ? { isBot: true } : {}),
+      ...(row.isActive === true ? { isActive: true } : {})
+    })
+  }
+  return out
+}
+
+function mergeWorkspaceItems(primary: WorkspaceItem[], extra: WorkspaceItem[]): WorkspaceItem[] {
+  const byKey = new Map<string, WorkspaceItem>()
+  const makeKey = (w: WorkspaceItem) =>
+    `${parseWorkspaceHostId(w.hostId).hostId}::${w.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()}::${w.id}`
+  const byHostPath = new Map<string, string>()
+  const makeHostPathKey = (w: WorkspaceItem) =>
+    `${parseWorkspaceHostId(w.hostId).hostId}::${w.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()}`
+
+  for (const w of primary) {
+    const key = makeKey(w)
+    byKey.set(key, { ...w })
+    byHostPath.set(makeHostPathKey(w), key)
+  }
+  for (const w of extra) {
+    const hpKey = makeHostPathKey(w)
+    const existingKey = byHostPath.get(hpKey)
+    if (existingKey) {
+      const prev = byKey.get(existingKey)!
+      byKey.set(existingKey, {
+        ...prev,
+        ...(w.selector && !prev.selector ? { selector: w.selector } : {}),
+        ...(w.isBot ? { isBot: true } : {}),
+        ...(w.isActive ? { isActive: true } : {}),
+        ...(w.name && !prev.name ? { name: w.name } : {})
+      })
+    } else {
+      const key = makeKey(w)
+      byKey.set(key, { ...w })
+      byHostPath.set(hpKey, key)
+    }
+  }
+  return Array.from(byKey.values())
+}
+
+function findActiveWorkspace(
+  workspaces: WorkspaceItem[],
+  ctx: { workspaceId?: string; displayName?: string } | null
+): WorkspaceItem | undefined {
+  if (!workspaces.length) return undefined
+  const cid = (ctx?.workspaceId || '').trim()
+  if (cid) {
+    const exact = workspaces.find((w) => w.id === cid)
+    if (exact) return exact
+    const stripped = cid.replace(/^folder:/, '')
+    const folderMatch = workspaces.find(
+      (w) => w.id === `folder:${stripped}` || w.id.replace(/^folder:/, '') === stripped || w.selector === cid
+    )
+    if (folderMatch) return folderMatch
+  } else {
+    const activeMarked = workspaces.find((w) => w.isActive === true)
+    if (activeMarked) return activeMarked
+  }
+  const cname = (ctx?.displayName || '').trim().toLowerCase()
+  if (cname) {
+    const byName = workspaces.filter((w) => w.name.trim().toLowerCase() === cname)
+    if (byName.length === 1) return byName[0]
+  }
+  return undefined
+}
+
 function mapRawAgentsForEnvironment(opts: {
   rawAgents: Array<Record<string, unknown>>
   environmentId: string
   hosts: HostInfo[]
   pairedHost?: HostInfo
   activeHost: HostInfo
+  activeWorkspaceId?: string
+  activeWorkspaceSelector?: string
   workspacePath: string
   workspaceName: string
 }): Array<ChatSessionItem & { _match: number }> {
   const normWs = (opts.workspacePath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
   const normWsName = (opts.workspaceName || '').trim().toLowerCase()
+  const normActiveId = (opts.activeWorkspaceId || '').trim().toLowerCase()
+  const normActiveStripped = normActiveId.replace(/^folder:/, '')
+  const normActiveSelector = (opts.activeWorkspaceSelector || '').trim().toLowerCase()
+  const normActiveSelectorStripped = normActiveSelector.replace(/^folder:/, '')
   const isPaired = opts.environmentId !== 'local'
 
   return opts.rawAgents
     .filter((a) => typeof a.orcaSessionId === 'string' && a.orcaSessionId.trim().length > 0)
     .map((a) => {
-      const wt = String(a.worktreeId || '').replace(/\\/g, '/').toLowerCase()
+      const wt = String(a.worktreeId || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+      const wtStripped = wt.replace(/^folder:/, '')
       const wsLabel = String(a.workspace || '')
       let itemHostId: string
       let itemHostName: string
@@ -508,9 +771,17 @@ function mapRawAgentsForEnvironment(opts: {
       }
 
       const sameHost = itemHostId === opts.activeHost.hostId
+      const matchesActiveId = Boolean(
+        (normActiveId && (wt === normActiveId || (normActiveStripped && wtStripped === normActiveStripped))) ||
+          (normActiveSelector &&
+            (wt === normActiveSelector || (normActiveSelectorStripped && wtStripped === normActiveSelectorStripped)))
+      )
+      const matchesWsPath = Boolean(
+        normWs && (wt === normWs || wt.endsWith(`::${normWs}`) || wt.endsWith(`:${normWs}`))
+      )
       const matchesWs =
         sameHost &&
-        Boolean((normWs && wt.includes(normWs)) || (normWsName && wsLabel.trim().toLowerCase() === normWsName))
+        Boolean(matchesActiveId || matchesWsPath || (normWsName && wsLabel.trim().toLowerCase() === normWsName))
       const matchScore = matchesWs ? 2 : sameHost ? 1 : 0
 
       return {
@@ -525,6 +796,7 @@ function mapRawAgentsForEnvironment(opts: {
         hostId: itemHostId,
         hostName: itemHostName,
         ...(isPaired ? { environmentId: opts.environmentId } : {}),
+        ...(matchesWs ? { isActiveWorkspace: true } : {}),
         _match: matchScore
       }
     })
@@ -766,18 +1038,19 @@ export function formatConversationMarkdown(opts: {
 
 async function discoverHostSnapshot(orca: OrcaWorkerApi): Promise<{
   ctx: { workspaceId?: string; branch: string; displayName: string; terminals: Array<{ id: string; title?: string }> } | null
-  workspaces: Array<{ id: string; name: string; path: string; hostId: string | null }>
+  workspaces: WorkspaceItem[]
   hosts: HostInfo[]
   activeHost: HostInfo
+  activeWorkspace?: WorkspaceItem
   workspacePath: string
   localAgentsParsed: Record<string, unknown> | null
 }> {
   const ctx = await orca.host.call('workspace.readContext').catch(() => null)
   const listed = await orca.host.call('workspace.list').catch(() => ({ workspaces: [], truncated: false }))
-  const workspaces = Array.isArray(listed?.workspaces) ? listed.workspaces : []
+  const listedWorkspaces: WorkspaceItem[] = Array.isArray(listed?.workspaces) ? listed.workspaces : []
 
   // Avoid hitting the real machine CLI during isolated mock-host tests/checks when no workspace exists
-  if (!ctx && workspaces.length === 0 && !runtimeOverrides) {
+  if (!ctx && listedWorkspaces.length === 0 && !runtimeOverrides) {
     return {
       ctx: null,
       workspaces: [],
@@ -788,11 +1061,15 @@ async function discoverHostSnapshot(orca: OrcaWorkerApi): Promise<{
     }
   }
 
-  const [hostListParsed, envListParsed, localAgentsParsed] = await Promise.all([
+  const [hostListParsed, envListParsed, localAgentsParsed, localPsParsed] = await Promise.all([
     runOrcaJsonAsync(['host', 'list'], { timeout: 4000 }),
     runOrcaJsonAsync(['environment', 'list'], { timeout: 4000 }),
-    runOrcaJsonAsync(['agent', 'list'], { environmentId: 'local', timeout: 5000 })
+    runOrcaJsonAsync(['agent', 'list'], { environmentId: 'local', timeout: 5000 }),
+    runOrcaJsonAsync(['worktree', 'ps', '--limit', '100'], { environmentId: 'local', timeout: 4500 })
   ])
+
+  // Merge folder & Bot workspaces from `orca worktree ps` (not always included in workspace.list)
+  const workspaces = mergeWorkspaceItems(listedWorkspaces, parseWorktreePsWorkspaces(localPsParsed, 'local'))
 
   const hostListRows = Array.isArray((hostListParsed?.result as { hosts?: unknown } | undefined)?.hosts)
     ? ((hostListParsed?.result as { hosts: Array<Record<string, unknown>> }).hosts)
@@ -809,21 +1086,24 @@ async function discoverHostSnapshot(orca: OrcaWorkerApi): Promise<{
     omittedHostIds
   })
 
-  const activeWs = ctx?.workspaceId ? workspaces.find((w) => w.id === ctx.workspaceId) : undefined
-  const activeHost = findHostById(hosts, activeWs?.hostId ?? 'local')
-  const workspacePath = activeWs?.path || ''
+  const activeWorkspace = findActiveWorkspace(workspaces, ctx)
+  const activeHost = findHostById(hosts, activeWorkspace?.hostId ?? 'local')
+  const workspacePath = activeWorkspace?.path || ''
 
-  return { ctx, workspaces, hosts, activeHost, workspacePath, localAgentsParsed }
+  return { ctx, workspaces, hosts, activeHost, activeWorkspace, workspacePath, localAgentsParsed }
 }
 
 async function getWorkspaceContextInfo(orca: OrcaWorkerApi): Promise<WorkspaceContextSnapshot> {
   try {
-    const { ctx, workspaces, hosts, activeHost, workspacePath, localAgentsParsed } = await discoverHostSnapshot(orca)
-    if (!ctx && workspaces.length === 0 && !runtimeOverrides) {
+    const { ctx, workspaces: initialWorkspaces, hosts, activeHost, activeWorkspace, workspacePath, localAgentsParsed } =
+      await discoverHostSnapshot(orca)
+    if (!ctx && initialWorkspaces.length === 0 && !runtimeOverrides) {
       return { workspaceName: '', workspacePath: '', hosts: [], chats: [], recentFiles: [], terminals: [] }
     }
 
-    const workspaceName = ctx?.displayName || ''
+    const workspaceName = ctx?.displayName || activeWorkspace?.name || ''
+    const activeWorkspaceId = activeWorkspace?.id || ctx?.workspaceId || ''
+    const activeWorkspaceSelector = activeWorkspace?.selector || ''
     const now = Date.now()
     const pairedHosts = hosts.filter((h) => {
       if (h.kind !== 'environment' || !h.environmentId) return false
@@ -836,16 +1116,7 @@ async function getWorkspaceContextInfo(orca: OrcaWorkerApi): Promise<WorkspaceCo
       return !(failedAt && now - failedAt < PAIRED_NEGATIVE_CACHE_MS)
     })
 
-    // Query recent docs for active workspace (local fs OR safe SSH, NEVER local fs for remote paths!)
-    const recentFilesPromise: Promise<RecentFileItem[]> = !workspacePath
-      ? Promise.resolve([])
-      : activeHost.kind === 'local'
-        ? scanRecentFiles(workspacePath, 10)
-        : activeHost.kind === 'ssh'
-          ? scanRemoteSshRecentFiles(activeHost, workspacePath, 10)
-          : Promise.resolve([])
-
-    // Query agents & live terminals from every paired server in parallel (bounded timeout, non-blocking)
+    // Query agents & live terminals from every eligible paired server in parallel (bounded timeout, non-blocking)
     const pairedResultsPromise = Promise.allSettled(
       pairedHosts.map(async (pairedHost) => {
         const envId = pairedHost.environmentId!
@@ -857,7 +1128,91 @@ async function getWorkspaceContextInfo(orca: OrcaWorkerApi): Promise<WorkspaceCo
       })
     )
 
-    const [recentFiles, pairedSettled] = await Promise.all([recentFilesPromise, pairedResultsPromise])
+    // Query recent docs for active local workspace + local Bot workspaces
+    const localBotWorkspaces = initialWorkspaces
+      .filter(
+        (w) =>
+          w.isBot === true &&
+          parseWorkspaceHostId(w.hostId).kind === 'local' &&
+          Boolean(w.path) &&
+          w.path !== workspacePath
+      )
+      .slice(0, 4)
+
+    const localFilesPromise: Promise<RecentFileItem[]> = (async () => {
+      const activeDocs =
+        workspacePath && activeHost.kind === 'local'
+          ? await scanRecentFiles(workspacePath, 10, activeWorkspace?.isBot ? activeWorkspace.name : undefined)
+          : []
+      const botDocLists = await Promise.all(
+        localBotWorkspaces.map((botWs) => scanRecentFiles(botWs.path, 5, botWs.name).catch(() => []))
+      )
+      return [...activeDocs, ...botDocLists.flat()]
+    })()
+
+    // Filter out offline & negative-cached SSH hosts BEFORE applying the 6-workspace cap
+    // so disconnected SSH targets never crowd out connected SSH workspaces (even when focused locally).
+    // Paired remote server docs are shared cleanly via the official in-document "Intranet Share" view.
+    const sshWorkspaces = initialWorkspaces
+      .filter((workspace) => {
+        if (!workspace.path) return false
+        const host = findHostById(hosts, workspace.hostId || 'local')
+        return isSshHostEligibleForDocScan(host, now)
+      })
+      .sort((left, right) => {
+        const leftActive = Number(left.id === activeWorkspaceId)
+        const rightActive = Number(right.id === activeWorkspaceId)
+        if (rightActive !== leftActive) return rightActive - leftActive
+        const leftHost = findHostById(hosts, left.hostId || 'local')
+        const rightHost = findHostById(hosts, right.hostId || 'local')
+        const leftConnected = Number(leftHost.connected === true)
+        const rightConnected = Number(rightHost.connected === true)
+        if (rightConnected !== leftConnected) return rightConnected - leftConnected
+        return Number(rightHost.hostId === activeHost.hostId) - Number(leftHost.hostId === activeHost.hostId)
+      })
+      .slice(0, 6)
+
+    const sshFilesPromise: Promise<RecentFileItem[]> = (async () => {
+      const found: RecentFileItem[] = []
+      for (let index = 0; index < sshWorkspaces.length; index += 3) {
+        const batch = await Promise.all(
+          sshWorkspaces.slice(index, index + 3).map(async (workspace) => {
+            const host = findHostById(hosts, workspace.hostId!)
+            if (!isSshHostEligibleForDocScan(host)) return []
+            const sshDocs = await scanRemoteSshRecentFiles(host, workspace.path, 10).catch(() => [])
+            const labelWorkspace = workspace.isBot || workspace.id !== activeWorkspaceId
+            return labelWorkspace && workspace.name ? sshDocs.map((d) => ({ ...d, workspace: workspace.name })) : sshDocs
+          })
+        )
+        found.push(...batch.flat())
+      }
+      return found
+    })()
+
+    const [localFiles, sshFiles, pairedSettled] = await Promise.all([
+      localFilesPromise,
+      sshFilesPromise,
+      pairedResultsPromise
+    ])
+
+    const updatedHosts = hosts.map((h) => ({ ...h }))
+    for (const entry of pairedSettled) {
+      if (entry.status !== 'fulfilled') continue
+      const { pairedHost, envId, agentsRes, termsRes } = entry.value
+      const reachable = Boolean(agentsRes || termsRes)
+      if (reachable) {
+        pairedNegativeCache.delete(envId)
+      } else {
+        pairedNegativeCache.set(envId, Date.now())
+      }
+      const hostIdx = updatedHosts.findIndex((h) => h.hostId === pairedHost.hostId)
+      if (hostIdx >= 0 && updatedHosts[hostIdx].connected === undefined) {
+        updatedHosts[hostIdx].connected = reachable
+      }
+    }
+    const recentFiles = Array.from(
+      new Map([...localFiles, ...sshFiles].map((file) => [`${file.hostId}:${file.absPath}`, file])).values()
+    )
 
     // Collect chats from local runtime (+ local SSH targets) and every paired server
     const allChatCandidates: Array<ChatSessionItem & { _match: number }> = []
@@ -869,6 +1224,8 @@ async function getWorkspaceContextInfo(orca: OrcaWorkerApi): Promise<WorkspaceCo
           environmentId: 'local',
           hosts,
           activeHost,
+          activeWorkspaceId,
+          activeWorkspaceSelector,
           workspacePath,
           workspaceName
         })
@@ -895,22 +1252,11 @@ async function getWorkspaceContextInfo(orca: OrcaWorkerApi): Promise<WorkspaceCo
       })
     }
 
-    const updatedHosts = hosts.map((h) => ({ ...h }))
     const normActivePath = workspacePath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 
     for (const entry of pairedSettled) {
       if (entry.status !== 'fulfilled') continue
       const { pairedHost, envId, agentsRes, termsRes } = entry.value
-      const hostIdx = updatedHosts.findIndex((h) => h.hostId === pairedHost.hostId)
-      const reachable = Boolean(agentsRes || termsRes)
-      if (reachable) {
-        pairedNegativeCache.delete(envId)
-      } else {
-        pairedNegativeCache.set(envId, Date.now())
-      }
-      if (hostIdx >= 0 && updatedHosts[hostIdx].connected === undefined) {
-        updatedHosts[hostIdx].connected = reachable
-      }
 
       const rawAgents = (agentsRes?.result as { agents?: Array<Record<string, unknown>> } | undefined)?.agents
       if (Array.isArray(rawAgents)) {
@@ -921,6 +1267,8 @@ async function getWorkspaceContextInfo(orca: OrcaWorkerApi): Promise<WorkspaceCo
             hosts: updatedHosts,
             pairedHost,
             activeHost,
+            activeWorkspaceId,
+            activeWorkspaceSelector,
             workspacePath,
             workspaceName
           })
@@ -1511,14 +1859,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     let effectiveHostId = input.hostId
     let effectiveSshHost = input.sshHost
 
-    // Resolve active workspace host BEFORE touching local disk when a relative path is given without an explicit host
-    if (!path.isAbsolute(rawPath) && !effectiveHostId && !effectiveSshHost) {
+    // Resolve active workspace host BEFORE touching local disk when a relative path (or path inside the active
+    // remote workspace) is given without an explicit host; keep explicit local absolute paths working locally.
+    if (!effectiveHostId && !effectiveSshHost) {
       const ws = cachedWs || (await getWorkspaceContextInfo(orca))
       cachedWs = ws
-      if (ws.activeHost?.kind === 'environment') {
-        return { ok: false, error: t(cfg.locale, 'worker.error.remoteDocUseEditor') }
-      }
-      if (ws.activeHost?.kind === 'ssh') {
+      const isRelativeOrInActiveRemote =
+        !path.isAbsolute(rawPath) ||
+        Boolean(ws.workspacePath && isPathWithinRoot(ws.workspacePath, rawPath))
+      if (isRelativeOrInActiveRemote && ws.activeHost?.kind === 'environment') {
+        effectiveHostId = ws.activeHost.hostId
+      } else if (isRelativeOrInActiveRemote && ws.activeHost?.kind === 'ssh') {
         effectiveHostId = ws.activeHost.hostId
         effectiveSshHost = sanitizeSshTarget(ws.activeHost.name) || undefined
       }
@@ -1526,7 +1877,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const parsedInputHost = effectiveHostId ? parseWorkspaceHostId(effectiveHostId) : undefined
 
-    // Paired remote Orca server file cannot be read from local disk; guide user to the in-document Intranet Share view
+    // Paired remote Orca server files cannot be read from local disk; guide user to the official in-document Intranet Share view
     if (parsedInputHost?.kind === 'environment') {
       return { ok: false, error: t(cfg.locale, 'worker.error.remoteDocUseEditor') }
     }
@@ -1904,10 +2255,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     void (async () => {
       try {
         const pluginKey = await resolvePluginKey()
-        const cli = findOrcaCli()
-        const child = spawn(cli, ['plugin', 'open', pluginKey, '--panel', PLUGIN_ID, '--json'], {
+        const cleanEnv = buildCleanOrcaEnv()
+        const spec = buildCliSpawnSpec(
+          findOrcaCli(),
+          ['plugin', 'open', pluginKey, '--panel', PLUGIN_ID, '--json'],
+          process.platform,
+          cleanEnv
+        )
+        const child = spawn(spec.command, spec.args, {
           stdio: ['ignore', 'pipe', 'pipe'],
-          env: buildCleanOrcaEnv()
+          cwd: os.tmpdir(),
+          windowsHide: true,
+          ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+          env: cleanEnv
         })
         let out = ''
         let err = ''

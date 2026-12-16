@@ -28,12 +28,12 @@ Review the permissions shown by Orca and re-run with `--approve <fingerprint>` (
 
 1. **Clipboard (fastest)**: Copy any text (`Cmd/Ctrl+C`) and press **`Cmd/Ctrl+Shift+L`** — a LAN link is generated and copied automatically.
 2. **In-Document Share (Local & Remote Hosts)**: Open any `.md`, `.markdown`, `.html`, or `.htm` file (including files on **SSH hosts** or **paired remote Orca servers**), switch the top-right editor view toggle to **`Intranet Share`**, and click **Share to Intranet**.
-3. **Full Conversation / Doc / Terminal**: Click **`Intranet Share`** in the bottom status bar to open the sidebar, filter or pick any chat (across local, SSH, and paired shared hosts), workspace doc, or terminal to share it.
+3. **Full Conversation / Doc / Terminal**: Click **`Intranet Share`** in the bottom status bar to open the sidebar, filter or pick any chat (defaults to the current workspace, with instant search across all hosts), workspace/Bot/SSH doc, or terminal to share it.
 4. **Manage Links**: Copy, open in browser, or **Unshare** from the date-grouped archive (immediately returns `404` in `builtin-lan` mode; removes the local record in `http-put` mode).
 
 ### Highlights
 
-- **Multi-Host Ready (Local + Paired Servers + SSH)**: Automatically discovers paired remote Orca hosts (`--environment <id>`) and SSH targets so you can browse, filter, and share sessions, terminals, and open documents from other shared hosts without leaving Orca.
+- **Multi-Host & Bot Ready (Local + Paired Servers + SSH + Bots)**: Built 100% on official Orca plugin APIs and the `orca` CLI—automatically discovers paired remote Orca hosts (`--environment <id>`), SSH targets, and Bot workspaces so you can browse, filter, and share sessions, terminals, and documents across hosts without leaving Orca.
 - **In-Document Editor View**: Contributes an optional **`Intranet Share`** view beside `Source` / `Preview` for `.md`/`.html` files (never overrides default opening), reading live document content directly from Orca for both local and remote hosts.
 
 - **Air-gapped & Standalone**: Built-in LAN HTTP server (`:17890`) with inline zero-CDN HTML/CSS/JS (chat bubbles, question TOC, light/dark toggle, code copy, raw & download). Optional generic `http-put` mode supports any external intranet server (with optional encrypted Bearer token stored in Orca Secrets via the panel).
@@ -55,7 +55,7 @@ Review the permissions shown by Orca and re-run with `--approve <fingerprint>` (
 
 ### Access & Privacy
 
-Runs as a `trusted-worker` using minimal capabilities (`storage:own`, `settings:own`, `secrets:own`, `notifications:show`, `workspace:read`, `terminal:read`) plus the local `orca` CLI to list/read sessions and open the panel. No data ever leaves your machine or LAN.
+Runs as a `trusted-worker` using minimal capabilities (`storage:own`, `settings:own`, `secrets:own`, `notifications:show`, `workspace:read`, `terminal:read`) plus the official `orca` CLI to list/read sessions, workspaces/Bots, terminals, and open the panel. No private Orca internals are loaded and no data ever leaves your machine or LAN.
 
 ### Develop & Verify
 
@@ -91,13 +91,13 @@ orca plugin install /path/to/orca-intranet-share
 
 1. **共享剪贴板（最快）**：复制任意内容（`Cmd/Ctrl+C`），按 **`Cmd/Ctrl+Shift+L`**，自动生成内网链接并复制到剪贴板。
 2. **文档内一键共享（支持本机与远程主机）**：打开任意 `.md` / `.html` 文档（包括 **SSH 主机**或**共享远程 Orca 主机**上的文档），在标签页右上角视图切换为 **`Intranet Share`**，点击「一键内网共享」即可出链。
-3. **跨主机共享整段对话 / 文档 / 终端**：点击底部状态栏 **`内网共享`** 打开右侧面板，自动聚合本机与已添加的共享主机对话与终端，支持按主机筛选并一键分享。
+3. **跨主机共享整段对话 / 文档 / 终端**：点击底部状态栏 **`内网共享`** 打开右侧面板，默认聚焦当前工作区对话（避免几十条历史刷屏），支持一键切换全部主机或跨工作区搜索，并支持本地/Bot/SSH 文档与跨主机终端一键分享。
 4. **随时撤回**：在「按时间目录归档」中可一键复制、浏览器打开或**取消共享**（内置 LAN 模式下立即返回 `404`；`http-put` 模式下移除本地记录）。
 
 ### 核心特点
 
-- **原生支持多主机 / 共享主机**：自动发现已配对的远程 Orca 共享主机（`--environment`）和 SSH 目标，跨主机聚合与筛选对话、读取远程终端与 SSH 文档，且远程会话不会误读本机磁盘日志。
-- **文档视图内嵌内网共享**：为 `.md` / `.markdown` / `.html` / `.htm` 注册可选 `Intranet Share` 视图（不改变默认打开方式），直接通过 Orca 文档通道获取内容，远程主机文档与未保存编辑均可直接内网分享。
+- **原生支持多主机 / 共享主机 / Bot**：100% 基于 Orca 官方插件 API 与官方 CLI，自动发现已配对的远程共享主机（`--environment`）、SSH 目标与 Bot 工作区，跨主机聚合与筛选对话、读取远程终端、Bot 与 SSH 文档，且远程会话不会误读本机磁盘日志。
+- **文档视图内嵌内网共享**：为 `.md` / `.markdown` / `.html` / `.htm` 注册可选 `Intranet Share` 视图（不改变默认打开方式），直接通过 Orca 官方文档通道获取内容，本机、SSH、共享远程主机文档与未保存编辑均可直接内网分享。
 
 - **离线即用**：默认自带局域网 HTTP 服务（端口 `17890`），内置零 CDN 对话流/Markdown 网页（提问目录、深浅色切换、代码复制、原文件下载）；也支持切换为通用 `http-put` 推送至任意外部内网服务（面板支持加密保存可选 Bearer Token）。
 - **默认防目录遍历**：访问 `/` 和 `/d/<date>/` 默认返回 `403`，文件名附带 6 位随机后缀，仅持有精确链接者可访问。

@@ -11,7 +11,7 @@ export interface ParsedHostId {
 
 export function sanitizeEnvironmentSelector(raw?: string | null): string {
   const cleaned = String(raw || '').trim()
-  if (!cleaned || cleaned.startsWith('-') || /[\u0000-\u001f\u007f]/.test(cleaned)) {
+  if (!cleaned || cleaned.startsWith('-') || /[\u0000-\u001f\u007f&|<>^%!"()]/.test(cleaned)) {
     return ''
   }
   if (cleaned.length > 160) return ''
@@ -27,7 +27,7 @@ export function sanitizeSshTarget(raw?: string | null): string {
 
 export function sanitizeTerminalId(raw?: string | null): string {
   const cleaned = String(raw || '').trim()
-  if (!cleaned || cleaned.startsWith('-') || /[\s\u0000-\u001f\u007f]/.test(cleaned)) {
+  if (!cleaned || cleaned.startsWith('-') || /[\s\u0000-\u001f\u007f&|<>^%!"()]/.test(cleaned)) {
     return ''
   }
   if (cleaned.length > 200) return ''
@@ -42,10 +42,12 @@ export function shellSingleQuote(raw: string): string {
 }
 
 export function buildCleanOrcaEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const next: NodeJS.ProcessEnv = { ...baseEnv }
-  delete next.ORCA_ENVIRONMENT
-  delete next.ORCA_PAIRING_CODE
-  delete next.ORCA_REMOTE_PAIRING
+  const blocked = new Set(['orca_environment', 'orca_pairing_code', 'orca_remote_pairing', 'electron_run_as_node'])
+  const next: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (blocked.has(key.toLowerCase())) continue
+    next[key] = value
+  }
   return next
 }
 
@@ -70,7 +72,10 @@ export function parseWorkspaceHostId(rawHostId?: string | null): ParsedHostId {
     return { hostId: 'ssh:invalid', kind: 'ssh' }
   }
   if (raw.startsWith('ssh-')) {
-    return { hostId: `ssh:${raw}`, kind: 'ssh', sshTargetId: raw }
+    if (!/[\u0000-\u001f\u007f]/.test(raw)) {
+      return { hostId: `ssh:${raw}`, kind: 'ssh', sshTargetId: raw }
+    }
+    return { hostId: 'ssh:invalid', kind: 'ssh' }
   }
   // Treat unrecognized non-local host identifiers conservatively as paired runtime ids if safe
   const fallbackEnv = sanitizeEnvironmentSelector(raw)

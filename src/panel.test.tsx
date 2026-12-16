@@ -121,6 +121,45 @@ test('renders English native workspace lists and triggers 1-click chat, terminal
   await view.unmount()
 })
 
+test('remote SSH document click forwards its host, sshHost, and path while a local workspace is active', async () => {
+  const captured: Array<Record<string, unknown>> = []
+  const host = mockHost({
+    requests: {
+      'share.state': () => makeSampleState({
+        activeHost: { hostId: 'local', kind: 'local', name: 'LocalMac' },
+        recentFiles: [
+          {
+            relPath: 'docs/remote.md',
+            absPath: '/srv/project/docs/remote.md',
+            name: 'remote.md',
+            updatedAt: 1000,
+            hostId: 'ssh:ssh-gpu',
+            hostName: 'GPU-Box',
+            sshHost: 'gpu-box'
+          }
+        ]
+      }),
+      'share.file': (input) => {
+        captured.push(input as unknown as Record<string, unknown>)
+        return { ok: false, error: 'Test result' }
+      }
+    }
+  })
+  const view = await mount(panel, { host, locale: 'en-US' })
+  try {
+    await view.toggle({ label: 'Recent Workspace Docs (1)' })
+    await view.press({ label: 'remote.md' })
+    assert.equal(captured[0].hostId, 'ssh:ssh-gpu')
+    assert.equal(captured[0].sshHost, 'gpu-box')
+    assert.equal(captured[0].filePath, '/srv/project/docs/remote.md')
+    assert.ok(Object.values(captured[0]).every((value) => value !== undefined))
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.refusals, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
 test('automatically switches panel UI to Chinese when Orca env.locale is zh-CN', async () => {
   const current = makeSampleState({ locale: 'zh' })
   let receivedLocale: string | undefined
@@ -304,4 +343,82 @@ test('supports multi-host chat filtering, paired host chat/terminal forwarding, 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
+})
+
+test('defaults chat list to Current Workspace scope, supports cross-workspace search, and paginates large chat lists', async () => {
+  const chats = [
+    {
+      sessionId: 'ws-chat-1',
+      title: 'Active Task One',
+      agent: 'codex',
+      workspace: 'current-app',
+      kind: 'chat',
+      state: 'done',
+      updatedAt: 20_000,
+      hostId: 'local',
+      hostName: 'LocalMac',
+      isActiveWorkspace: true
+    },
+    {
+      sessionId: 'ws-chat-2',
+      title: 'Active Task Two',
+      agent: 'claude',
+      workspace: 'current-app',
+      kind: 'chat',
+      state: 'done',
+      updatedAt: 19_000,
+      hostId: 'local',
+      hostName: 'LocalMac',
+      isActiveWorkspace: true
+    },
+    ...Array.from({ length: 10 }, (_, idx) => ({
+      sessionId: `other-chat-${idx + 1}`,
+      title: `Other Workspace Chat ${idx + 1}`,
+      agent: 'codex',
+      workspace: `repo-${idx + 1}`,
+      kind: 'chat',
+      state: 'done',
+      updatedAt: 10_000 - idx * 100,
+      hostId: 'local',
+      hostName: 'LocalMac'
+    }))
+  ]
+
+  const host = mockHost({
+    requests: {
+      'share.state': () => makeSampleState({ chats })
+    }
+  })
+
+  const view = await mount(panel, { host, locale: 'en-US' })
+  try {
+    // Defaults to Current Workspace (2 chats) instead of dumping all 12
+    assert.ok(view.find({ label: 'Active Task One' }))
+    assert.ok(view.find({ label: 'Active Task Two' }))
+    assert.equal(view.find({ label: 'Other Workspace Chat 1' }), null)
+
+    // Typing a query searches across all loaded workspaces immediately
+    await view.type({ label: 'Search chats' }, 'Other Workspace Chat 9')
+    assert.ok(view.find({ label: 'Other Workspace Chat 9' }))
+    await view.type({ label: 'Search chats' }, '', { replace: true })
+
+    // Single-host scope selector labels all chats as All Workspaces (12) instead of All Hosts
+    const scopeSelect = view.find({ label: 'Host' })
+    assert.ok(scopeSelect)
+    const scopeOpts = (scopeSelect.props.options as Array<{ value: string; label: string }>) || []
+    assert.ok(scopeOpts.some((o) => o.value === 'all' && o.label === 'All Workspaces (12)'))
+
+    // Switching scope to All Workspaces shows top 8 first + Show all (12) button
+    await view.select({ label: 'Host' }, 'all')
+    assert.ok(view.find({ label: 'Other Workspace Chat 6' }))
+    assert.equal(view.find({ label: 'Other Workspace Chat 10' }), null)
+    assert.ok(view.find({ text: 'Show all (12)' }))
+
+    await view.press({ text: 'Show all (12)' })
+    assert.ok(view.find({ label: 'Other Workspace Chat 10' }))
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.refusals, [])
+  } finally {
+    await view.unmount()
+  }
 })

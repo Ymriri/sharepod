@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "intranet-share",
   "name": "Intranet Share",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Offline intranet sharing for Orca: 1-click share full conversations, open Markdown/HTML docs (local, SSH, or paired shared hosts), clipboard snippets, or terminal output into date-organized LAN URLs with SHA-256 deduplication.",
   "author": {
     "name": "Ymriri",

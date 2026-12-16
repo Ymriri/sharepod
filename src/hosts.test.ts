@@ -41,6 +41,10 @@ test('parseWorkspaceHostId classifies local, paired runtime, and SSH hosts and f
     kind: 'ssh',
     sshTargetId: 'ssh-123-abc'
   })
+  assert.deepEqual(parseWorkspaceHostId('ssh-bad\nid'), {
+    hostId: 'ssh:invalid',
+    kind: 'ssh'
+  })
   assert.deepEqual(parseWorkspaceHostId('--bad-flag'), { hostId: 'local', kind: 'local' })
 })
 
@@ -49,6 +53,8 @@ test('sanitizeEnvironmentSelector, sanitizeSshTarget, sanitizeTerminalId, and sh
   assert.equal(sanitizeEnvironmentSelector('Build Server'), 'Build Server')
   assert.equal(sanitizeEnvironmentSelector('--help'), '')
   assert.equal(sanitizeEnvironmentSelector('bad\nenv'), '')
+  assert.equal(sanitizeEnvironmentSelector('env&calc'), '')
+  assert.equal(sanitizeEnvironmentSelector('env(1)'), '')
 
   assert.equal(sanitizeSshTarget('gpu-box'), 'gpu-box')
   assert.equal(sanitizeSshTarget('dev@10.0.0.5'), 'dev@10.0.0.5')
@@ -60,25 +66,31 @@ test('sanitizeEnvironmentSelector, sanitizeSshTarget, sanitizeTerminalId, and sh
   assert.equal(sanitizeTerminalId('--help'), '')
   assert.equal(sanitizeTerminalId('term bad'), '')
   assert.equal(sanitizeTerminalId('term\nid'), '')
+  assert.equal(sanitizeTerminalId('term|id'), '')
+  assert.equal(sanitizeTerminalId('term)id'), '')
 
   assert.equal(shellSingleQuote("/home/dev/it's a $doc.md"), "'/home/dev/it'\\''s a $doc.md'")
   assert.throws(() => shellSingleQuote('/tmp/bad\npath.md'))
   assert.throws(() => shellSingleQuote('/tmp/bad\0path.md'))
 })
 
-test('buildCleanOrcaEnv strips remote pairing overrides without touching unrelated vars', () => {
+test('buildCleanOrcaEnv strips remote pairing overrides and ELECTRON_RUN_AS_NODE case-insensitively without touching unrelated vars', () => {
   const cleaned = buildCleanOrcaEnv({
     PATH: '/usr/bin',
-    ORCA_ENVIRONMENT: 'remote-box',
+    Orca_Environment: 'remote-box',
     ORCA_PAIRING_CODE: 'orca://pair?code=abc',
     ORCA_REMOTE_PAIRING: '1',
+    electron_run_as_node: '1',
     CUSTOM_FLAG: 'keep'
   })
   assert.equal(cleaned.PATH, '/usr/bin')
   assert.equal(cleaned.CUSTOM_FLAG, 'keep')
+  assert.equal(cleaned.Orca_Environment, undefined)
   assert.equal(cleaned.ORCA_ENVIRONMENT, undefined)
   assert.equal(cleaned.ORCA_PAIRING_CODE, undefined)
   assert.equal(cleaned.ORCA_REMOTE_PAIRING, undefined)
+  assert.equal(cleaned.electron_run_as_node, undefined)
+  assert.equal(cleaned.ELECTRON_RUN_AS_NODE, undefined)
 })
 
 test('mergeDiscoveredHosts deduplicates across all four sources and keeps human names', () => {
