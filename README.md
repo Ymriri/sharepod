@@ -1,47 +1,52 @@
-<p align="center"><img src="assets/icon.png" width="96" alt="Intranet Share icon"></p>
+![SharePod — From one Orca to another. A share arrow connects two orcas.](assets/cover.png)
 
-# Intranet Share for Orca
+<p align="center">
+  <strong>Share a conversation with one link.</strong><br>
+  一条链接，把你的 Orca 对话分享给同事。
+</p>
 
-**[English](#english)** · **[中文](#中文)**
-
-![Intranet Share in Orca](assets/cover.png)
-
----
+<p align="center">
+  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="#install">Install</a> · <a href="#安装">安装</a>
+</p>
 
 ## English
 
-Zero-cloud, zero-CDN, zero-dependency LAN sharing for Orca — turn conversations, open Markdown/HTML docs (local, SSH, or paired shared hosts), clipboard snippets, or terminal output into shareable intranet links in one click.
+Pick a chat in **SharePod**, then send the copied link to a teammate on your network. They can read the whole thread in a browser and jump straight to a question. No account or plugin needed to view it.
+
+You can also share Markdown or HTML documents, clipboard text, and terminal output. The built-in server works without internet access, external scripts, or additional packages.
 
 ### Install
 
 ```sh
 # From GitHub
-orca plugin install Ymriri/orca-intranet-share
+orca plugin install Ymriri/sharepod
 
 # Or offline from a local folder
-orca plugin install /path/to/orca-intranet-share
+orca plugin install /path/to/sharepod
 ```
 
 Review the permissions shown by Orca and re-run with `--approve <fingerprint>` (or install from Orca **Settings → Plugins**).
 
+If you used Intranet Share (`intranet-share`), SharePod has a new plugin ID. Settings, tokens, and shared links stay with the old plugin. Disable it before starting SharePod to avoid port and shortcut conflicts. Existing LAN links need the old plugin running.
+
 ### Quick Start
 
 1. **Clipboard (fastest)**: Copy any text (`Cmd/Ctrl+C`) and press **`Cmd/Ctrl+Shift+L`** — a LAN link is generated and copied automatically.
-2. **In-Document Share (Local & Remote Hosts)**: Open any `.md`, `.markdown`, `.html`, or `.htm` file (including files on **SSH hosts** or **paired remote Orca servers**), switch the top-right editor view toggle to **`Intranet Share`**, and click **Share to Intranet**.
-3. **Full Conversation / Doc / Terminal**: Click **`Intranet Share`** in the bottom status bar to open the sidebar, filter or pick any chat (defaults to the current workspace, with instant search across all hosts), workspace/Bot/SSH doc, or terminal to share it.
+2. **In-Document Share (Local & Remote Hosts)**: Open any `.md`, `.markdown`, `.html`, or `.htm` file (including files on **SSH hosts** or **paired remote Orca servers**), switch the top-right editor view toggle to **`SharePod`**, and click **Share to Intranet**.
+3. **Full Conversation / Doc / Terminal**: Click **`SharePod`** in the bottom status bar to open the sidebar, filter or pick any chat (defaults to the current workspace, with instant search across all hosts), workspace/Bot/SSH doc, or terminal to share it.
 4. **Manage Links**: Copy, open in browser, or **Unshare** from the date-grouped archive (immediately returns `404` in `builtin-lan` mode; removes the local record in `http-put` mode).
 
 ### Highlights
 
 - **Multi-Host & Bot Ready (Local + Paired Servers + SSH + Bots)**: Built 100% on official Orca plugin APIs and the `orca` CLI—automatically discovers paired remote Orca hosts (`--environment <id>`), SSH targets, and Bot workspaces so you can browse, filter, and share sessions, terminals, and documents across hosts without leaving Orca.
-- **In-Document Editor View**: Contributes an optional **`Intranet Share`** view beside `Source` / `Preview` for `.md`/`.html` files (never overrides default opening), reading live document content directly from Orca for both local and remote hosts.
+- **In-Document Editor View**: Contributes an optional **`SharePod`** view beside `Source` / `Preview` for `.md`/`.html` files (never overrides default opening), reading live document content directly from Orca for both local and remote hosts.
 
 - **Air-gapped & Standalone**: Built-in LAN HTTP server (`:17890`) with inline zero-CDN HTML/CSS/JS (chat bubbles, question TOC, light/dark toggle, code copy, raw & download). Optional generic `http-put` mode supports any external intranet server (with optional encrypted Bearer token stored in Orca Secrets via the panel).
 - **Unlisted Links by Default**: Directory listing (`/` and `/d/<date>/`) returns `403 Forbidden` unless explicitly enabled; filenames include a random 6-hex suffix.
 - **SHA-256 Deduplication**: Re-sharing unchanged content reuses the existing URL instead of creating duplicates.
 - **Auto i18n**: Native English by default; switches automatically to Chinese when Orca runs in Chinese (or override in Settings).
 
-### Settings (`Settings → Plugins → Intranet Share`)
+### Settings (`Settings → Plugins → SharePod`)
 
 | Setting | Default | Description |
 | --- | --- | --- |
@@ -73,31 +78,35 @@ MIT, see [LICENSE](LICENSE).
 
 ## 中文
 
-纯内网、零云账号、零外网 CDN、零第三方依赖的 Orca 共享插件，一键将对话、已打开的文档（本机 / SSH / 共享远程主机）、剪贴板或终端输出生成局域网直链。
+在 **SharePod** 里选一段对话，把自动复制的链接发给同一局域网的同事。对方用浏览器就能看完整对话，按提问跳转到关心的部分，无需登录或安装插件。
+
+也可以分享 Markdown 或 HTML 文档、剪贴板文字和终端输出。插件自带本地服务，无需外网、CDN 或额外依赖。
 
 ### 安装
 
 ```sh
 # 从 GitHub 安装
-orca plugin install Ymriri/orca-intranet-share
+orca plugin install Ymriri/sharepod
 
 # 或离线从本地目录安装
-orca plugin install /path/to/orca-intranet-share
+orca plugin install /path/to/sharepod
 ```
 
 核对 Orca 输出的权限与指纹后附加 `--approve <fingerprint>` 即可完成离线安装（也可在 Orca **Settings → Plugins** 中安装）。
 
+SharePod 使用新的插件 ID。旧版 Intranet Share（`intranet-share`）的设置、令牌和分享记录不会自动迁移。为避免端口和快捷键冲突，请先停用旧版再启用 SharePod。旧版局域网链接需要旧插件运行才能访问。
+
 ### 30 秒上手
 
 1. **共享剪贴板（最快）**：复制任意内容（`Cmd/Ctrl+C`），按 **`Cmd/Ctrl+Shift+L`**，自动生成内网链接并复制到剪贴板。
-2. **文档内一键共享（支持本机与远程主机）**：打开任意 `.md` / `.html` 文档（包括 **SSH 主机**或**共享远程 Orca 主机**上的文档），在标签页右上角视图切换为 **`Intranet Share`**，点击「一键内网共享」即可出链。
-3. **跨主机共享整段对话 / 文档 / 终端**：点击底部状态栏 **`内网共享`** 打开右侧面板，默认聚焦当前工作区对话（避免几十条历史刷屏），支持一键切换全部主机或跨工作区搜索，并支持本地/Bot/SSH 文档与跨主机终端一键分享。
+2. **文档内一键共享（支持本机与远程主机）**：打开任意 `.md` / `.html` 文档（包括 **SSH 主机**或**共享远程 Orca 主机**上的文档），在标签页右上角视图切换为 **`SharePod`**，点击「一键内网共享」即可出链。
+3. **跨主机共享整段对话 / 文档 / 终端**：点击底部状态栏 **`SharePod`** 打开右侧面板，默认聚焦当前工作区对话（避免几十条历史刷屏），支持一键切换全部主机或跨工作区搜索，并支持本地/Bot/SSH 文档与跨主机终端一键分享。
 4. **随时撤回**：在「按时间目录归档」中可一键复制、浏览器打开或**取消共享**（内置 LAN 模式下立即返回 `404`；`http-put` 模式下移除本地记录）。
 
 ### 核心特点
 
 - **原生支持多主机 / 共享主机 / Bot**：100% 基于 Orca 官方插件 API 与官方 CLI，自动发现已配对的远程共享主机（`--environment`）、SSH 目标与 Bot 工作区，跨主机聚合与筛选对话、读取远程终端、Bot 与 SSH 文档，且远程会话不会误读本机磁盘日志。
-- **文档视图内嵌内网共享**：为 `.md` / `.markdown` / `.html` / `.htm` 注册可选 `Intranet Share` 视图（不改变默认打开方式），直接通过 Orca 官方文档通道获取内容，本机、SSH、共享远程主机文档与未保存编辑均可直接内网分享。
+- **文档视图内嵌内网共享**：为 `.md` / `.markdown` / `.html` / `.htm` 注册可选 `SharePod` 视图（不改变默认打开方式），直接通过 Orca 官方文档通道获取内容，本机、SSH、共享远程主机文档与未保存编辑均可直接内网分享。
 
 - **离线即用**：默认自带局域网 HTTP 服务（端口 `17890`），内置零 CDN 对话流/Markdown 网页（提问目录、深浅色切换、代码复制、原文件下载）；也支持切换为通用 `http-put` 推送至任意外部内网服务（面板支持加密保存可选 Bearer Token）。
 - **默认防目录遍历**：访问 `/` 和 `/d/<date>/` 默认返回 `403`，文件名附带 6 位随机后缀，仅持有精确链接者可访问。

@@ -174,7 +174,7 @@ test('automatically switches panel UI to Chinese when Orca env.locale is zh-CN',
 
   const view = await mount(panel, { host, locale: 'zh-CN' })
   assert.equal(receivedLocale, 'zh-CN')
-  assert.ok(view.find({ text: '内网共享' }))
+  assert.ok(view.find({ text: 'SharePod' }))
   assert.ok(view.find({ text: '一键共享剪贴板 → 2026-12-12/' }))
   assert.ok(view.find({ label: '工作区最近文档 (1)' }))
   assert.ok(view.find({ label: '工作区终端 (1)' }))
@@ -304,7 +304,7 @@ test('supports multi-host chat filtering, paired host chat/terminal forwarding, 
   const view = await mount(panel, { host, locale: 'en-US' })
   assert.ok(view.find({ text: /Remote host: GPU-Server/ }))
   assert.ok(view.find({ text: /Remote Host Docs/ }))
-  assert.ok(view.find({ text: /Intranet Share/ }))
+  assert.ok(view.find({ text: /SharePod/ }))
 
   // Filter by paired host via Select (uses canonical host label from st.hosts, not inner SSH suffix)
   const hostSelect = view.find({ label: 'Host' })

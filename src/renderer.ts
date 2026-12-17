@@ -499,7 +499,7 @@ export function renderSharePage(opts: {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>${escapeHtml(title)} — Intranet Share</title>
+<title>${escapeHtml(title)} — SharePod</title>
 <style>
 ${SHARED_STYLES}
 .doc-wrap { max-width: 960px; margin: 22px auto 48px; padding: 0 16px; }
@@ -582,7 +582,7 @@ export function renderIndexPage(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>${escapeHtml(filterGroup ? `${filterGroup} — Intranet Share` : 'Orca Intranet Share')}</title>
+<title>${escapeHtml(filterGroup ? `${filterGroup} — SharePod` : 'SharePod')}</title>
 <style>
 ${SHARED_STYLES}
 .idx-wrap { max-width: 900px; margin: 22px auto 48px; padding: 0 16px; display: flex; flex-direction: column; gap: 16px; }

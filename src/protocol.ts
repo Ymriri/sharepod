@@ -1,4 +1,4 @@
-// Panel <-> Worker typed contract for Intranet Share v0.6.1.
+// Panel <-> Worker typed contract for SharePod v0.7.0.
 import type { LanguageSetting, UiLocale } from './i18n'
 
 export type { LanguageSetting, UiLocale }

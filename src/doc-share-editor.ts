@@ -1,4 +1,4 @@
-// Custom editor frame for 1-click Intranet Share directly from any opened .md / .html document
+// Custom editor frame for 1-click SharePod directly from any opened .md / .html document
 // (works identically for local workspaces, SSH hosts, and paired remote Orca servers).
 import type { EditorDocument } from 'orca/frame'
 import { resolveLocale, t, type UiLocale } from './i18n'

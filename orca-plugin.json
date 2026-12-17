@@ -1,21 +1,21 @@
 {
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
-  "id": "intranet-share",
-  "name": "Intranet Share",
-  "version": "0.6.1",
-  "description": "Offline intranet sharing for Orca: 1-click share full conversations, open Markdown/HTML docs (local, SSH, or paired shared hosts), clipboard snippets, or terminal output into date-organized LAN URLs with SHA-256 deduplication.",
+  "id": "sharepod",
+  "name": "SharePod",
+  "version": "0.7.0",
+  "description": "Share a conversation, document, snippet, or terminal output from Orca with a single link. Teammates on your network can open it in any browser, without internet access.",
   "author": {
     "name": "Ymriri",
     "url": "https://github.com/Ymriri"
   },
-  "repository": "https://github.com/Ymriri/orca-intranet-share",
-  "homepage": "https://github.com/Ymriri/orca-intranet-share",
+  "repository": "https://github.com/Ymriri/sharepod",
+  "homepage": "https://github.com/Ymriri/sharepod",
   "license": "MIT",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Intranet Share in Orca: offline styled conversation viewer with question navigation beside the Intranet Share sidebar panel."
+    "alt": "SharePod — From one Orca to another. A bright green share arrow connects two orcas above the waves."
   },
   "engines": {
     "orca": ">=1.4.248"
@@ -26,8 +26,8 @@
   "contributes": {
     "panels": [
       {
-        "id": "intranet-share",
-        "title": "Intranet Share",
+        "id": "sharepod",
+        "title": "SharePod",
         "icon": "link",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -35,8 +35,8 @@
     ],
     "customEditors": [
       {
-        "id": "intranet-share-doc",
-        "title": "Intranet Share",
+        "id": "sharepod-doc",
+        "title": "SharePod",
         "extensions": [
           ".md",
           ".markdown",
@@ -51,19 +51,19 @@
     ],
     "commands": [
       {
-        "id": "intranet-share.openPanel",
-        "title": "Intranet Share: Open Share Panel",
+        "id": "sharepod.openPanel",
+        "title": "SharePod: Open Share Panel",
         "when": "global"
       },
       {
-        "id": "intranet-share.shareClipboard",
-        "title": "Intranet Share: Share Clipboard to Intranet",
+        "id": "sharepod.shareClipboard",
+        "title": "SharePod: Share Clipboard to Intranet",
         "when": "global"
       }
     ],
     "keybindings": [
       {
-        "command": "intranet-share.shareClipboard",
+        "command": "sharepod.shareClipboard",
         "key": "Mod+Shift+L",
         "when": "global"
       }
@@ -71,11 +71,11 @@
     "statusBarItems": [
       {
         "id": "quick-share",
-        "text": "Intranet Share",
+        "text": "SharePod",
         "icon": "link",
         "tone": "neutral",
-        "tooltip": "Open Intranet Share panel (Cmd/Ctrl+Shift+L shares clipboard)",
-        "command": "intranet-share.openPanel"
+        "tooltip": "Open SharePod panel (Cmd/Ctrl+Shift+L shares clipboard)",
+        "command": "sharepod.openPanel"
       }
     ],
     "settings": [

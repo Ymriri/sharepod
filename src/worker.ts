@@ -89,7 +89,7 @@ export interface WorkerRuntimeOverrides {
   runSshCommand?: (sshTarget: string, remoteCommand: string, timeoutMs?: number) => Promise<SshExecResult>
 }
 
-const PLUGIN_ID = 'intranet-share'
+const PLUGIN_ID = 'sharepod'
 const STORAGE_ITEMS = 'shares.v1'
 const STORAGE_HOST_LOCALE = 'ui.locale'
 const SECRET_TOKEN = 'authToken'
@@ -1152,7 +1152,7 @@ async function getWorkspaceContextInfo(orca: OrcaWorkerApi): Promise<WorkspaceCo
 
     // Filter out offline & negative-cached SSH hosts BEFORE applying the 6-workspace cap
     // so disconnected SSH targets never crowd out connected SSH workspaces (even when focused locally).
-    // Paired remote server docs are shared cleanly via the official in-document "Intranet Share" view.
+    // Paired remote server docs are shared cleanly via the official in-document "SharePod" view.
     const sshWorkspaces = initialWorkspaces
       .filter((workspace) => {
         if (!workspace.path) return false
@@ -1877,7 +1877,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const parsedInputHost = effectiveHostId ? parseWorkspaceHostId(effectiveHostId) : undefined
 
-    // Paired remote Orca server files cannot be read from local disk; guide user to the official in-document Intranet Share view
+    // Paired remote Orca server files cannot be read from local disk; guide user to the official in-document SharePod view
     if (parsedInputHost?.kind === 'environment') {
       return { ok: false, error: t(cfg.locale, 'worker.error.remoteDocUseEditor') }
     }
@@ -2249,7 +2249,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true }
   })
 
-  orca.commands.register('intranet-share.openPanel', async () => {
+  orca.commands.register(`${PLUGIN_ID}.openPanel`, async () => {
     const cfg = await readConfig()
     // Resolve plugin key & launch `orca plugin open` asynchronously so the worker never deadlocks Orca's command IPC
     void (async () => {
@@ -2292,7 +2292,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return t(cfg.locale, 'worker.cmd.openingPanel')
   })
 
-  orca.commands.register('intranet-share.shareClipboard', async () => {
+  orca.commands.register(`${PLUGIN_ID}.shareClipboard`, async () => {
     const cfg = await readConfig()
     const clip = readSystemClipboard(cfg.locale)
     if (!clip.ok || !clip.text.trim()) {

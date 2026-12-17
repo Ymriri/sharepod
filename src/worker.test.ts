@@ -209,8 +209,8 @@ test('explicit language setting overrides host locale including openPanel comman
   try {
     const st = await worker.request('share.state', { locale: 'zh-CN' })
     assert.equal(st.locale, 'en')
-    const msg = await worker.command('intranet-share.openPanel')
-    assert.equal(msg, 'Opening Intranet Share panel')
+    const msg = await worker.command('sharepod.openPanel')
+    assert.equal(msg, 'Opening SharePod panel')
   } finally {
     await worker.deactivate()
   }
@@ -255,26 +255,26 @@ test('formatConversationMarkdown keeps clean user/assistant turns and skips tool
 test('pickInstalledPluginKey prefers enabled dev copy and matches any publisher namespace', () => {
   assert.equal(
     main.pickInstalledPluginKey([
-      { pluginKey: 'acme.intranet-share', status: 'running' },
-      { pluginKey: 'local.intranet-share', isDev: true, status: 'running' },
+      { pluginKey: 'acme.sharepod', status: 'running' },
+      { pluginKey: 'local.sharepod', isDev: true, status: 'running' },
       { pluginKey: 'other.plugin' }
     ]),
-    'local.intranet-share'
+    'local.sharepod'
   )
   assert.equal(
     main.pickInstalledPluginKey([
-      { pluginKey: 'disabled.intranet-share', status: 'disabled' },
-      { pluginKey: 'acme.intranet-share', status: 'running' }
+      { pluginKey: 'disabled.sharepod', status: 'disabled' },
+      { pluginKey: 'acme.sharepod', status: 'running' }
     ]),
-    'acme.intranet-share'
+    'acme.sharepod'
   )
   assert.equal(
     main.pickInstalledPluginKey([
-      { pluginKey: '--evil.intranet-share', status: 'running', isDev: true },
-      { pluginKey: 'bad&cmd.intranet-share', status: 'running', isDev: true },
-      { pluginKey: 'safe-org.intranet-share', status: 'running' }
+      { pluginKey: '--evil.sharepod', status: 'running', isDev: true },
+      { pluginKey: 'bad&cmd.sharepod', status: 'running', isDev: true },
+      { pluginKey: 'safe-org.sharepod', status: 'running' }
     ]),
-    'safe-org.intranet-share'
+    'safe-org.sharepod'
   )
 })
 
@@ -623,7 +623,7 @@ test('multi-host paired server discovery lists remote chats & terminals, routes 
       copyUrl: false
     })
     assert.equal(fileRes.ok, false)
-    assert.ok((fileRes.error || '').includes('Intranet Share'))
+    assert.ok((fileRes.error || '').includes('SharePod'))
     assert.ok(cliCalls.some((c) => c.args[0] === 'agent' && c.args[1] === 'read' && c.environmentId === 'env-gpu'))
   } finally {
     main.setWorkerRuntimeOverrides(null)
@@ -631,7 +631,7 @@ test('multi-host paired server discovery lists remote chats & terminals, routes 
   }
 })
 
-test('paired remote workspaces stay isolated from local disk and guide share.file to the Intranet Share custom editor', async () => {
+test('paired remote workspaces stay isolated from local disk and guide share.file to the SharePod custom editor', async () => {
   main.setWorkerRuntimeOverrides({
     async runOrcaJson(args) {
       const command = args.slice(0, 2).join(' ')
@@ -676,7 +676,7 @@ test('paired remote workspaces stay isolated from local disk and guide share.fil
       copyUrl: false
     })
     assert.equal(result.ok, false)
-    assert.ok((result.error || '').includes('Intranet Share'))
+    assert.ok((result.error || '').includes('SharePod'))
   } finally {
     main.setWorkerRuntimeOverrides(null)
     await worker.deactivate()
@@ -737,7 +737,7 @@ test('relative-path share.file on a paired remote host before share.state return
       copyUrl: false
     })
     assert.equal(res.ok, false)
-    assert.ok((res.error || '').includes('Intranet Share'))
+    assert.ok((res.error || '').includes('SharePod'))
   } finally {
     main.setWorkerRuntimeOverrides(null)
     await worker.deactivate()
@@ -809,7 +809,7 @@ async function verifySshWorkspaceDocs(activeWorkspace: string): Promise<void> {
             id: 'ws-local-ssh',
             kind: 'worktree',
             name: 'local-docs',
-            path: '/tmp/intranet-share-missing-workspace',
+            path: '/tmp/sharepod-missing-workspace',
             branch: 'main',
             hostId: 'local'
           }
@@ -907,7 +907,7 @@ test('offline SSH workspaces do not crowd out online SSH docs and failing SSH ho
       'workspace.readContext': { workspaceId: 'ws-local', branch: 'main', displayName: 'local', terminals: [] },
       'workspace.list': {
         workspaces: [
-          { id: 'ws-local', kind: 'worktree', name: 'local', path: '/tmp/intranet-share-missing-local', branch: 'main', hostId: 'local' },
+          { id: 'ws-local', kind: 'worktree', name: 'local', path: '/tmp/sharepod-missing-local', branch: 'main', hostId: 'local' },
           // 7 offline SSH workspaces appear BEFORE the online SSH workspace
           ...Array.from({ length: 7 }, (_, i) => ({
             id: `ws-off-${i}`,
