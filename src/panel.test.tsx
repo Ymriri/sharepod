@@ -1,158 +1,122 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
-import type { ShareState } from './protocol'
+import type {
+  ChatSessionItem,
+  LiveTerminalItem,
+  PageResult,
+  RecentFileItem,
+  ShareRecord,
+  ShareSummary,
+  UnresolvedPublication
+} from './protocol'
 
-function makeSampleState(overrides: Partial<ShareState> = {}): ShareState {
+function makeSummary(overrides: Partial<ShareSummary> = {}): ShareSummary {
   return {
+    workerInstanceId: 'w-test-1',
     mode: 'builtin-lan',
     language: 'auto',
     locale: 'en',
     hasAuthToken: false,
     serverRunning: true,
     serverUrl: 'http://192.168.1.25:17890',
+    localIps: [],
+    storage: {
+      directory: '/tmp/sharepod-test',
+      usedBytes: 0,
+      maxStorageMb: 512,
+      maxStagingMb: 1024,
+      expireHours: 0,
+      totalItems: 0
+    },
     allowDirectoryBrowse: false,
-    defaultFolder: '2026-12-12',
+    defaultFolder: '2026-12-22',
     workspaceName: 'sample-api',
-    chats: [
-      {
-        sessionId: 'sess-1',
-        title: 'Debug Redis Timeout',
-        agent: 'antigravity',
-        kind: 'chat',
-        state: 'done',
-        updatedAt: Date.now()
-      }
-    ],
-    recentFiles: [
-      { relPath: 'docs/report.md', absPath: '/tmp/docs/report.md', name: 'report.md', updatedAt: Date.now() }
-    ],
-    terminals: [{ id: 'term_1', title: 'dev-server' }],
-    items: [],
+    hosts: [{ hostId: 'local', kind: 'local', name: 'LocalMac', connected: true }],
+    counts: { chats: 1, activeWorkspaceChats: 1, files: 1, terminals: 1, archive: 0, unresolved: 0 },
+    discoveryCapped: false,
+    archiveRev: 1,
+    sourceRev: 1,
+    configRev: 1,
+    opsRev: 1,
     ...overrides
   }
 }
 
-test('renders English native workspace lists and triggers 1-click chat, terminal, and clipboard sharing', async () => {
-  const current = makeSampleState()
+function pageOf<T>(items: T[], revision = 1, workerInstanceId = 'w-test-1'): PageResult<T> {
+  return { items, hasMore: false, total: items.length, revision, workerInstanceId }
+}
+
+test('renders thin paginated v0.9 panel, triggers detached chat/terminal/clipboard/file-path sharing, and reacts to coalesced share.updated hints', async () => {
+  const archive: ShareRecord[] = []
+  const chats: ChatSessionItem[] = [
+    { sessionId: 'sess-1', title: 'Debug Redis Timeout', agent: 'antigravity', kind: 'chat', state: 'done', updatedAt: Date.now(), hostId: 'local', isActiveWorkspace: true }
+  ]
+  const files: RecentFileItem[] = [
+    { relPath: 'docs/report.md', absPath: '/tmp/docs/report.md', name: 'report.md', updatedAt: Date.now(), hostId: 'local' }
+  ]
+  const terminals: LiveTerminalItem[] = [{ id: 'term_1', title: 'dev-server', hostId: 'local' }]
+  const startedPayloads: Array<Record<string, unknown>> = []
   let receivedLocale: string | undefined
+
   const host = mockHost({
     requests: {
-      'share.state': (input) => {
+      'share.summary': (input) => {
         receivedLocale = input?.locale
-        return current
+        return makeSummary({
+          storage: { directory: '/tmp/sharepod-test', usedBytes: 88, maxStorageMb: 512, maxStagingMb: 1024, expireHours: 0, totalItems: archive.length },
+          counts: { chats: chats.length, activeWorkspaceChats: 1, files: files.length, terminals: terminals.length, archive: archive.length, unresolved: 0 }
+        })
       },
-      'share.chat': ({ sessionId }) => {
-        const item = {
-          id: 'chat1234',
-          group: '2026-12-12',
-          filename: `172200-${sessionId}.md`,
-          format: 'md' as const,
-          mode: 'builtin-lan' as const,
-          sourceKind: 'chat' as const,
-          url: `http://192.168.1.25:17890/s/2026-12-12/172200-${sessionId}.md`,
-          rawUrl: `http://192.168.1.25:17890/raw/2026-12-12/172200-${sessionId}.md`,
-          downloadUrl: `http://192.168.1.25:17890/download/2026-12-12/172200-${sessionId}.md`,
+      'share.list': () => pageOf(archive),
+      'share.unresolved': () => pageOf<UnresolvedPublication>([]),
+      'source.chats': () => pageOf(chats),
+      'source.files': () => pageOf(files),
+      'source.terminals': () => pageOf(terminals),
+      'share.start': (input) => {
+        startedPayloads.push(input as unknown as Record<string, unknown>)
+        const rec: ShareRecord = {
+          id: `id${startedPayloads.length}`,
+          group: '2026-12-22',
+          filename: `share-${startedPayloads.length}.md`,
+          format: 'md',
+          mode: 'builtin-lan',
+          url: `http://192.168.1.25:17890/s/2026-12-22/share-${startedPayloads.length}.md`,
+          rawUrl: `http://192.168.1.25:17890/raw/2026-12-22/share-${startedPayloads.length}.md`,
+          downloadUrl: `http://192.168.1.25:17890/download/2026-12-22/share-${startedPayloads.length}.md`,
           size: 88,
           createdAt: Date.now()
         }
-        current.items = [item, ...current.items]
-        return { ok: true, item, copied: true }
-      },
-      'share.terminal': ({ terminalId }) => {
-        const item = {
-          id: 'term5678',
-          group: '2026-12-12',
-          filename: `${terminalId}-abc123.md`,
-          format: 'md' as const,
-          mode: 'builtin-lan' as const,
-          sourceKind: 'terminal' as const,
-          url: `http://192.168.1.25:17890/s/2026-12-12/${terminalId}-abc123.md`,
-          rawUrl: `http://192.168.1.25:17890/raw/2026-12-12/${terminalId}-abc123.md`,
-          downloadUrl: `http://192.168.1.25:17890/download/2026-12-12/${terminalId}-abc123.md`,
-          size: 64,
-          createdAt: Date.now()
-        }
-        current.items = [item, ...current.items]
-        return { ok: true, item, copied: true }
-      },
-      'share.clipboard': () => {
-        const item = {
-          id: 'deadbeef',
-          group: '2026-12-12',
-          filename: '172200-dead.md',
-          format: 'md' as const,
-          mode: 'builtin-lan' as const,
-          url: 'http://192.168.1.25:17890/s/2026-12-12/172200-dead.md',
-          rawUrl: 'http://192.168.1.25:17890/raw/2026-12-12/172200-dead.md',
-          downloadUrl: 'http://192.168.1.25:17890/download/2026-12-12/172200-dead.md',
-          size: 42,
-          createdAt: Date.now()
-        }
-        current.items = [item, ...current.items]
-        return { ok: true, item, copied: true }
+        archive.unshift(rec)
+        return { operationId: `w-test-1:${startedPayloads.length}:ok`, workerInstanceId: 'w-test-1', phase: 'completed', result: { ok: true, item: rec, copied: true } }
       }
     }
   })
 
-  const view = await mount(panel, { host, locale: 'en-US' })
-  assert.equal(receivedLocale, 'en-US')
-  assert.ok(view.find({ text: '1-Click Share Clipboard → 2026-12-12/' }))
-  assert.ok(view.find({ label: 'Debug Redis Timeout' }))
-  assert.ok(view.find({ label: 'Recent Workspace Docs (1)' }))
-  assert.ok(view.find({ label: 'Active Terminals (1)' }))
-
-  // 1-click full conversation share
-  await view.press({ label: 'Debug Redis Timeout' })
-  await view.post('share.updated', current)
-  assert.ok(view.find({ text: 'http://192.168.1.25:17890/s/2026-12-12/172200-sess-1.md' }))
-
-  // 1-click active terminal share (expand collapsible first)
-  await view.toggle({ label: 'Active Terminals (1)' })
-  await view.press({ label: 'dev-server' })
-  await view.post('share.updated', current)
-  assert.ok(view.find({ text: 'http://192.168.1.25:17890/s/2026-12-12/term_1-abc123.md' }))
-
-  // 1-click clipboard share
-  await view.press({ text: '1-Click Share Clipboard → 2026-12-12/' })
-  await view.post('share.updated', current)
-  assert.ok(view.find({ text: 'http://192.168.1.25:17890/s/2026-12-12/172200-dead.md' }))
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.refusals, [])
-  await view.unmount()
-})
-
-test('remote SSH document click forwards its host, sshHost, and path while a local workspace is active', async () => {
-  const captured: Array<Record<string, unknown>> = []
-  const host = mockHost({
-    requests: {
-      'share.state': () => makeSampleState({
-        activeHost: { hostId: 'local', kind: 'local', name: 'LocalMac' },
-        recentFiles: [
-          {
-            relPath: 'docs/remote.md',
-            absPath: '/srv/project/docs/remote.md',
-            name: 'remote.md',
-            updatedAt: 1000,
-            hostId: 'ssh:ssh-gpu',
-            hostName: 'GPU-Box',
-            sshHost: 'gpu-box'
-          }
-        ]
-      }),
-      'share.file': (input) => {
-        captured.push(input as unknown as Record<string, unknown>)
-        return { ok: false, error: 'Test result' }
-      }
-    }
-  })
   const view = await mount(panel, { host, locale: 'en-US' })
   try {
-    await view.toggle({ label: 'Recent Workspace Docs (1)' })
-    await view.press({ label: 'remote.md' })
-    assert.equal(captured[0].hostId, 'ssh:ssh-gpu')
-    assert.equal(captured[0].sshHost, 'gpu-box')
-    assert.equal(captured[0].filePath, '/srv/project/docs/remote.md')
-    assert.ok(Object.values(captured[0]).every((value) => value !== undefined))
+    assert.equal(receivedLocale, 'en-US')
+    assert.ok(view.find({ text: '1-Click Share Clipboard → 2026-12-22/' }))
+    assert.ok(view.find({ label: 'Debug Redis Timeout' }))
+
+    await view.press({ label: 'Debug Redis Timeout' })
+    await view.post('share.updated', { eventSeq: 1, changed: ['archive'] })
+    assert.ok(view.find({ text: 'http://192.168.1.25:17890/s/2026-12-22/share-1.md' }))
+    assert.equal(startedPayloads[0].kind, 'chat')
+    assert.ok(typeof startedPayloads[0].clientRequestId === 'string')
+
+    await view.toggle({ label: 'Active Terminals (1)' })
+    await view.press({ label: 'dev-server' })
+    assert.equal(startedPayloads[1].kind, 'terminal')
+
+    await view.press({ text: '1-Click Share Clipboard → 2026-12-22/' })
+    assert.equal(startedPayloads[2].kind, 'clipboard')
+
+    // New Share by File Path input bypasses editor chunking completely
+    await view.toggle({ label: 'Share by Path / Session ID / Paste (Optional)' })
+    await view.type({ label: 'File Path (Local or SSH)' }, '/tmp/huge-log.md', { replace: true })
+    await view.press({ text: 'Share File' })
+    assert.equal(startedPayloads[3].kind, 'file')
+    assert.equal(startedPayloads[3].filePath, '/tmp/huge-log.md')
     assert.deepEqual(view.errors, [])
     assert.deepEqual(view.refusals, [])
   } finally {
@@ -160,262 +124,172 @@ test('remote SSH document click forwards its host, sshHost, and path while a loc
   }
 })
 
-test('automatically switches panel UI to Chinese when Orca env.locale is zh-CN', async () => {
-  const current = makeSampleState({ locale: 'zh' })
-  let receivedLocale: string | undefined
+test('renders Chinese auto locale, LAN IP picker, unresolved upload dismissal, and storageError fail-closed callout', async () => {
+  const unresolved: UnresolvedPublication[] = [
+    {
+      opId: 'w-old:9:ambig',
+      clientRequestId: 'cr-9',
+      group: '2026-12-22',
+      filename: 'put-file.md',
+      putUrl: 'http://192.168.1.10/share/2026-12-22/put-file.md',
+      viewUrl: 'http://192.168.1.10/share/2026-12-22/put-file.md',
+      createdAt: Date.now(),
+      phase: 'outcome_unknown'
+    }
+  ]
+  let dismissedId = ''
+  let selectedHost = ''
+
   const host = mockHost({
     requests: {
-      'share.state': (input) => {
-        receivedLocale = input?.locale
-        return current
+      'share.summary': () =>
+        makeSummary({
+          locale: 'zh',
+          localIps: [
+            { address: '192.168.1.25', interfaceName: 'en0', kind: 'lan' },
+            { address: '10.9.0.1', interfaceName: 'utun4', kind: 'vpn' }
+          ],
+          autoLanHost: '192.168.1.25',
+          activeLanHost: '192.168.1.25',
+          counts: { chats: 0, activeWorkspaceChats: 0, files: 0, terminals: 0, archive: 0, unresolved: unresolved.length },
+          storageError: 'Corrupt index.json'
+        }),
+      'share.list': () => pageOf<ShareRecord>([]),
+      'share.unresolved': () => pageOf(unresolved),
+      'source.chats': () => pageOf<ChatSessionItem>([]),
+      'source.files': () => pageOf<RecentFileItem>([]),
+      'source.terminals': () => pageOf<LiveTerminalItem>([]),
+      'share.resolveIntent': ({ opId }) => {
+        dismissedId = opId
+        unresolved.length = 0
+        return { ok: true }
+      },
+      'share.setHost': ({ host: next }) => {
+        selectedHost = next
+        return { ok: true, serverUrl: `http://${next || '192.168.1.25'}:17890` }
       }
     }
   })
 
   const view = await mount(panel, { host, locale: 'zh-CN' })
-  assert.equal(receivedLocale, 'zh-CN')
-  assert.ok(view.find({ text: 'SharePod' }))
-  assert.ok(view.find({ text: '一键共享剪贴板 → 2026-12-12/' }))
-  assert.ok(view.find({ label: '工作区最近文档 (1)' }))
-  assert.ok(view.find({ label: '工作区终端 (1)' }))
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.refusals, [])
-  await view.unmount()
-})
-
-test('exposes Bearer token configuration in http-put mode', async () => {
-  const current = makeSampleState({ mode: 'http-put', serverRunning: false })
-  let savedToken = ''
-  const host = mockHost({
-    requests: {
-      'share.state': () => current,
-      'share.setToken': ({ token }) => {
-        savedToken = token
-        current.hasAuthToken = Boolean(token)
-        return { ok: true }
-      }
-    }
-  })
-
-  const view = await mount(panel, { host, locale: 'en-US' })
-  await view.toggle({ label: 'HTTP PUT Bearer Token (Optional)' })
-  await view.type({ label: 'Bearer Token' }, 'secret-lan-token')
-  await view.press({ text: 'Save Token' })
-  assert.equal(savedToken, 'secret-lan-token')
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.refusals, [])
-  await view.unmount()
-})
-
-test('supports multi-host chat filtering, paired host chat/terminal forwarding, and remote host doc hint', async () => {
-  const current = makeSampleState({
-    activeHost: { hostId: 'runtime:env-gpu', kind: 'environment', name: 'GPU-Server', environmentId: 'env-gpu', connected: true },
-    hosts: [
-      { hostId: 'local', kind: 'local', name: 'LocalMac', connected: true },
-      { hostId: 'runtime:env-gpu', kind: 'environment', name: 'GPU-Server', environmentId: 'env-gpu', connected: true }
-    ],
-    chats: [
-      {
-        sessionId: 'remote-sess-99',
-        title: 'Train Vision Model',
-        agent: 'claude',
-        workspace: 'ml-pipeline',
-        kind: 'chat',
-        state: 'done',
-        updatedAt: Date.now(),
-        hostId: 'runtime:env-gpu',
-        hostName: 'GPU-Server / ssh-node-1',
-        environmentId: 'env-gpu'
-      },
-      {
-        sessionId: 'local-sess-1',
-        title: 'Local Refactor',
-        agent: 'codex',
-        workspace: 'web-app',
-        kind: 'chat',
-        state: 'done',
-        updatedAt: Date.now() - 1000,
-        hostId: 'local',
-        hostName: 'LocalMac'
-      }
-    ],
-    recentFiles: [],
-    terminals: [
-      {
-        id: 'term_remote_1',
-        title: 'gpu-train',
-        hostId: 'runtime:env-gpu',
-        hostName: 'GPU-Server / ssh-node-1',
-        environmentId: 'env-gpu'
-      }
-    ]
-  })
-
-  let capturedChatInput: Record<string, unknown> | null = null
-  let capturedTermInput: Record<string, unknown> | null = null
-
-  const host = mockHost({
-    requests: {
-      'share.state': () => current,
-      'share.chat': (input) => {
-        capturedChatInput = input as unknown as Record<string, unknown>
-        return {
-          ok: true,
-          copied: true,
-          item: {
-            id: 'rc1',
-            group: '2026-12-16',
-            filename: 'remote.md',
-            format: 'md',
-            mode: 'builtin-lan',
-            sourceKind: 'chat',
-            chatMeta: { title: 'Train Vision Model', agent: 'claude', sessionId: 'remote-sess-99', messageCount: 2, hostName: 'GPU-Server' },
-            url: 'http://192.168.1.25:17890/s/2026-12-16/remote.md',
-            rawUrl: 'http://192.168.1.25:17890/raw/2026-12-16/remote.md',
-            downloadUrl: 'http://192.168.1.25:17890/download/2026-12-16/remote.md',
-            size: 120,
-            createdAt: Date.now()
-          }
-        }
-      },
-      'share.terminal': (input) => {
-        capturedTermInput = input as unknown as Record<string, unknown>
-        return {
-          ok: true,
-          copied: true,
-          item: {
-            id: 'rt1',
-            group: '2026-12-16',
-            filename: 'gpu-train.md',
-            format: 'md',
-            mode: 'builtin-lan',
-            sourceKind: 'terminal',
-            url: 'http://192.168.1.25:17890/s/2026-12-16/gpu-train.md',
-            rawUrl: 'http://192.168.1.25:17890/raw/2026-12-16/gpu-train.md',
-            downloadUrl: 'http://192.168.1.25:17890/download/2026-12-16/gpu-train.md',
-            size: 80,
-            createdAt: Date.now()
-          }
-        }
-      }
-    }
-  })
-
-  const view = await mount(panel, { host, locale: 'en-US' })
-  assert.ok(view.find({ text: /Remote host: GPU-Server/ }))
-  assert.ok(view.find({ text: /Remote Host Docs/ }))
-  assert.ok(view.find({ text: /SharePod/ }))
-
-  // Filter by paired host via Select (uses canonical host label from st.hosts, not inner SSH suffix)
-  const hostSelect = view.find({ label: 'Host' })
-  assert.ok(hostSelect)
-  const opts = (hostSelect.props.options as Array<{ value: string; label: string }>) || []
-  assert.ok(opts.some((o) => o.value === 'runtime:env-gpu' && o.label === 'GPU-Server (1)'))
-  await view.select({ label: 'Host' }, 'runtime:env-gpu')
-  assert.ok(view.find({ label: 'Train Vision Model' }))
-  assert.equal(view.find({ label: 'Local Refactor' }), null)
-
-  // Clicking remote chat forwards environmentId & hostId cleanly without undefined values
-  await view.press({ label: 'Train Vision Model' })
-  assert.equal(capturedChatInput?.environmentId, 'env-gpu')
-  assert.equal(capturedChatInput?.hostId, 'runtime:env-gpu')
-  assert.equal(capturedChatInput?.hostName, 'GPU-Server / ssh-node-1')
-
-  // Clicking paired terminal forwards environmentId cleanly
-  await view.toggle({ label: 'Active Terminals (1)' })
-  await view.press({ label: 'gpu-train' })
-  assert.equal(capturedTermInput?.environmentId, 'env-gpu')
-
-  // When remote chats disappear, stale hostFilter must NOT leak into manual Session ID sharing
-  const localOnlyState = makeSampleState({
-    activeHost: { hostId: 'local', kind: 'local', name: 'LocalMac', connected: true },
-    hosts: [{ hostId: 'local', kind: 'local', name: 'LocalMac', connected: true }],
-    chats: [current.chats[1]]
-  })
-  await view.post('share.updated', localOnlyState)
-  capturedChatInput = null
-  await view.toggle({ label: 'Share by Session ID / Paste Text (Optional)' })
-  await view.type({ label: 'orcaSessionId / orcaTabId' }, 'manual-local-123')
-  await view.press({ text: 'Share Session' })
-  assert.equal(capturedChatInput?.sessionId, 'manual-local-123')
-  assert.equal(capturedChatInput?.hostId, undefined)
-
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.refusals, [])
-  await view.unmount()
-})
-
-test('defaults chat list to Current Workspace scope, supports cross-workspace search, and paginates large chat lists', async () => {
-  const chats = [
-    {
-      sessionId: 'ws-chat-1',
-      title: 'Active Task One',
-      agent: 'codex',
-      workspace: 'current-app',
-      kind: 'chat',
-      state: 'done',
-      updatedAt: 20_000,
-      hostId: 'local',
-      hostName: 'LocalMac',
-      isActiveWorkspace: true
-    },
-    {
-      sessionId: 'ws-chat-2',
-      title: 'Active Task Two',
-      agent: 'claude',
-      workspace: 'current-app',
-      kind: 'chat',
-      state: 'done',
-      updatedAt: 19_000,
-      hostId: 'local',
-      hostName: 'LocalMac',
-      isActiveWorkspace: true
-    },
-    ...Array.from({ length: 10 }, (_, idx) => ({
-      sessionId: `other-chat-${idx + 1}`,
-      title: `Other Workspace Chat ${idx + 1}`,
-      agent: 'codex',
-      workspace: `repo-${idx + 1}`,
-      kind: 'chat',
-      state: 'done',
-      updatedAt: 10_000 - idx * 100,
-      hostId: 'local',
-      hostName: 'LocalMac'
-    }))
-  ]
-
-  const host = mockHost({
-    requests: {
-      'share.state': () => makeSampleState({ chats })
-    }
-  })
-
-  const view = await mount(panel, { host, locale: 'en-US' })
   try {
-    // Defaults to Current Workspace (2 chats) instead of dumping all 12
-    assert.ok(view.find({ label: 'Active Task One' }))
-    assert.ok(view.find({ label: 'Active Task Two' }))
-    assert.equal(view.find({ label: 'Other Workspace Chat 1' }), null)
+    assert.ok(view.find({ label: '存储目录异常' }))
+    assert.ok(view.find({ text: 'Corrupt index.json' }))
+    assert.ok(view.find({ label: '待确认上传 (1)' }))
+    await view.press({ text: '已核实并忽略' })
+    assert.equal(dismissedId, 'w-old:9:ambig')
 
-    // Typing a query searches across all loaded workspaces immediately
-    await view.type({ label: 'Search chats' }, 'Other Workspace Chat 9')
-    assert.ok(view.find({ label: 'Other Workspace Chat 9' }))
-    await view.type({ label: 'Search chats' }, '', { replace: true })
+    await view.select({ label: '共享 IP' }, '10.9.0.1')
+    assert.equal(selectedHost, '10.9.0.1')
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.refusals, [])
+  } finally {
+    await view.unmount()
+  }
+})
 
-    // Single-host scope selector labels all chats as All Workspaces (12) instead of All Hosts
-    const scopeSelect = view.find({ label: 'Host' })
-    assert.ok(scopeSelect)
-    const scopeOpts = (scopeSelect.props.options as Array<{ value: string; label: string }>) || []
-    assert.ok(scopeOpts.some((o) => o.value === 'all' && o.label === 'All Workspaces (12)'))
+test('renders Bot badges and Bots filter, and sends explicit hostId=local when active workspace is remote', async () => {
+  const chats: ChatSessionItem[] = [
+    {
+      sessionId: 'bot-1',
+      title: 'Daily Triage',
+      agent: 'antigravity',
+      workspace: 'Ops Helper',
+      kind: 'chat',
+      state: 'done',
+      updatedAt: Date.now(),
+      hostId: 'local',
+      isBot: true,
+      botName: 'Ops Helper'
+    }
+  ]
+  const files: RecentFileItem[] = [
+    {
+      relPath: 'guide.md',
+      absPath: '/tmp/bot/guide.md',
+      name: 'guide.md',
+      updatedAt: Date.now(),
+      hostId: 'local',
+      workspace: 'Ops Helper',
+      isBot: true,
+      botName: 'Ops Helper'
+    }
+  ]
+  const archive: ShareRecord[] = [
+    {
+      id: 'botarch1',
+      group: '2026-12-22',
+      filename: 'triage.md',
+      format: 'md',
+      mode: 'builtin-lan',
+      url: 'http://192.168.1.25:17890/s/2026-12-22/triage.md',
+      rawUrl: 'http://192.168.1.25:17890/raw/2026-12-22/triage.md',
+      downloadUrl: 'http://192.168.1.25:17890/download/2026-12-22/triage.md',
+      size: 128,
+      createdAt: Date.now(),
+      sourceKind: 'chat',
+      chatMeta: { title: 'Daily Triage', agent: 'antigravity', sessionId: 'bot-1', messageCount: 2, isBot: true, botName: 'Ops Helper' }
+    }
+  ]
+  const seenChatScopes: string[] = []
+  const startedPayloads: Array<Record<string, unknown>> = []
 
-    // Switching scope to All Workspaces shows top 8 first + Show all (12) button
-    await view.select({ label: 'Host' }, 'all')
-    assert.ok(view.find({ label: 'Other Workspace Chat 6' }))
-    assert.equal(view.find({ label: 'Other Workspace Chat 10' }), null)
-    assert.ok(view.find({ text: 'Show all (12)' }))
+  const host = mockHost({
+    requests: {
+      'share.summary': () =>
+        makeSummary({
+          locale: 'zh',
+          activeHost: { hostId: 'ssh:devbox', kind: 'ssh', name: 'devbox', connected: true },
+          hosts: [
+            { hostId: 'local', kind: 'local', name: 'LocalMac', connected: true },
+            { hostId: 'ssh:devbox', kind: 'ssh', name: 'devbox', connected: true }
+          ],
+          counts: { chats: 1, activeWorkspaceChats: 0, bots: 1, files: 1, terminals: 0, archive: 1, unresolved: 0 }
+        }),
+      'share.list': () => pageOf(archive),
+      'share.unresolved': () => pageOf<UnresolvedPublication>([]),
+      'source.chats': (input) => {
+        seenChatScopes.push(input?.scope || '')
+        return pageOf(chats)
+      },
+      'source.files': () => pageOf(files),
+      'source.terminals': () => pageOf<LiveTerminalItem>([]),
+      'share.start': (input) => {
+        startedPayloads.push(input as unknown as Record<string, unknown>)
+        return { operationId: 'w-test-1:bot:ok', workerInstanceId: 'w-test-1', phase: 'completed', result: { ok: true, item: archive[0] } }
+      }
+    }
+  })
 
-    await view.press({ text: 'Show all (12)' })
-    assert.ok(view.find({ label: 'Other Workspace Chat 10' }))
+  const view = await mount(panel, { host, locale: 'zh-CN' })
+  try {
+    // Bot label visible on chat list item and Bot badge visible on archive card
+    const botChatNode = view.find({ label: 'Daily Triage' })
+    assert.ok(botChatNode)
+    assert.ok(JSON.stringify(view.tree()).includes('[机器人] antigravity · Ops Helper'))
+    assert.ok(view.find({ text: '机器人' }))
+
+    // Bots scope filter requests scope='bots'
+    await view.select({ label: '主机' }, 'bots')
+    assert.ok(seenChatScopes.includes('bots'))
+
+    // Bot doc shows [机器人] label
+    await view.toggle({ label: '工作区最近文档 (1)' })
+    assert.ok(JSON.stringify(view.tree()).includes('[机器人] guide.md · Ops Helper'))
+
+    // Sharing local path while active host is SSH MUST explicitly send hostId: 'local'
+    await view.toggle({ label: '按路径 / Session ID 共享 / 手动粘贴（可选）' })
+    await view.type({ label: '文件路径（本机或 SSH）' }, '/tmp/local-file.md', { replace: true })
+    await view.press({ text: '按路径共享' })
+    assert.equal(startedPayloads[0].kind, 'file')
+    assert.equal(startedPayloads[0].hostId, 'local')
+
+    // Sharing Bot chat passes isBot and botName through to worker
+    await view.press({ label: 'Daily Triage' })
+    assert.equal(startedPayloads[1].kind, 'chat')
+    assert.equal(startedPayloads[1].isBot, true)
+    assert.equal(startedPayloads[1].botName, 'Ops Helper')
+
     assert.deepEqual(view.errors, [])
     assert.deepEqual(view.refusals, [])
   } finally {

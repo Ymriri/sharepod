@@ -2,7 +2,7 @@
 
 ## Project Purpose
 
-**SharePod** (plugin ID `sharepod`, currently `v0.7.0`) is a **standalone, zero-dependency, zero-cloud Orca plugin** for sharing conversations, snippets, terminal output, and local or remote-host Markdown/HTML files over an **air-gapped intranet**.
+**SharePod** (plugin ID `sharepod`, currently `v0.9.0`) is a **standalone, zero-dependency, zero-cloud Orca plugin** for sharing conversations, snippets, terminal output, and local or remote-host Markdown/HTML files over an **air-gapped intranet**.
 
 It replaces Orca's cloud-only `orca artifacts share` inside isolated LANs with two completely decoupled modes:
 1. **Default `builtin-lan` mode**: Runs a lightweight `node:http` server inside the plugin worker (`0.0.0.0:17890` by default) serving styled offline HTML pages (zero external CDN), raw text, and file downloads.
@@ -22,17 +22,31 @@ sharepod/
 │   └── cover.png           # 1600×1000 static PNG cover image (<= 1024 KB)
 └── src/
     ├── i18n.ts             # Zero-dependency EN (native default) / ZH localization following Orca's `env.locale`
-    ├── protocol.ts         # Shared panel/editor <-> worker typed RPC & event contract
+    ├── protocol.ts         # Thin control-plane RPC contract, revision-bound Page<T>, detached OperationSnapshot
+    ├── ingest.ts           # Constant-space streaming UTF-8 normalized SHA-256 (Hash.copy()) & pipe helpers
+    ├── chunk-upload.ts     # Envelope-aware, replay-safe, rate-limit-compliant adaptive chunked uploader (pure-JS SHA-256)
     ├── hosts.ts            # Pure multi-host (local / paired runtime / SSH) discovery, routing & safe SSH helpers
-    ├── worker.ts           # Trusted worker: LAN HTTP server, dedup, clipboard, multi-host chat/file/terminal/Bot exporters, commands
-    ├── renderer.ts         # Pure offline zero-CDN HTML renderer (styled Chat thread UI, Markdown doc, index)
-    ├── doc-share-editor.ts # Optional Custom Editor view ("SharePod") for open .md/.html docs across local & remote hosts
-    ├── panel.tsx           # Orca Components sidebar UI (workspace-first chat scope, multi-host filter, pagination, search, auto i18n)
+    ├── network.ts          # Pure local multi-IP discovery, interface classification, host sanitization & bind resolution
+    ├── sources.ts          # Streaming local/SSH file adapters, async clipboard read/write, bounded terminal.read, CLI helpers
+    ├── transcripts.ts      # 4-tier local-only best-effort transcript adapters & 2-phase streaming exporter (4 MiB line cap)
+    ├── share-store.ts      # Store-owned staging, leases, StoreSnapshot, two-branch commit, migration barrier, .owner.json lock
+    ├── http-put.ts         # Streaming node:http/https PUT client (rejects all 3xx, 64 KiB cap, default outcome_unknown)
+    ├── publication.ts      # Detached ops (clientRequestId + workerInstanceId), .intents/, pre-PUT reservations, upload sessions
+    ├── lan-server.ts       # Read-only HTTP delivery via OpenShare leases, cached public config, /preview/ UTF-8 nosniff route
+    ├── renderer.ts         # Offline zero-CDN HTML renderer with in-loop structural/byte budgets & Large Document Shell
+    ├── worker.ts           # Thin coordinator, monotonic public config snapshot, coalesced invalidation, cooperative 2s shutdown
+    ├── doc-share-editor.ts # Custom Editor view ("SharePod") with 16 KiB prefix detect, 64 KiB preview cap, detached op cancel
+    ├── panel.tsx           # Thin paginated sidebar UI, Share by File Path, Unresolved Uploads, LAN IP picker, auto i18n
     ├── panel.check.ts      # `orca plugin check` visual/schema render scenarios
+    ├── ingest.test.ts      # Differential normalized SHA-256 parity & UTF-8 boundary truncation tests
+    ├── http-put.test.ts    # Streaming PUT, redirect rejection, exhaustive outcome_unknown & body cap tests
     ├── hosts.test.ts       # Multi-host discovery, routing & SSH sanitization tests
-    ├── doc-share-editor.test.ts # Custom editor format/filename detection & mockEditorHost sync tests
-    ├── worker.test.ts      # Worker unit, multi-host routing & live HTTP integration tests
-    └── panel.test.tsx      # Components panel interaction, multi-host filter & i18n tests
+    ├── chunk-upload.test.ts # Envelope-aware SHA-256 adaptive chunked upload & detached polling tests
+    ├── network.test.ts     # Local multi-IP discovery, prioritization & bind resolution tests
+    ├── share-store.test.ts # Store leases, pre-eviction quota, migration barrier, .owner.json recovery & fail-closed tests
+    ├── doc-share-editor.test.ts # Prefix detection, submittedVersion capture & chunked bridge tests
+    ├── worker.test.ts      # End-to-end 12 MiB streaming, /preview/, privacy, HTTP PUT intent blocking & 2s shutdown tests
+    └── panel.test.tsx      # Thin paginated panel, Share by File Path, Unresolved Uploads dismissal & i18n tests
 ```
 
 ## Non-Negotiable Security & UX Invariants
@@ -47,10 +61,10 @@ Preserve these invariants across all iterations unless the user explicitly asks 
    - When `false`, `GET /` and `GET /d/<group>/` MUST return `403 Forbidden`, and `/s/<group>/` returns `404`.
    - Rendered share pages (`renderChatPage` / `renderSharePage`) MUST NOT expose clickable links back to `/` or `/d/<group>/`.
    - Generated filenames MUST include a 6-character random hex suffix (`<stem>-<id6>.<ext>`) to prevent sibling URL enumeration.
-3. **Full-content SHA-256 deduplication**:
-   - Normalize line endings (`\r\n` -> `\n`) and trim before hashing the **complete** content.
-   - Re-sharing identical content in the same mode MUST reuse the existing record and URL without creating duplicates.
-   - Keep `formatConversationTurnsMarkdown` deterministic (do NOT embed live export timestamps inside the hashed Markdown body, otherwise unchanged conversations will fail to deduplicate).
+3. **Full-content normalized SHA-256 deduplication (first-published representation wins)**:
+   - Normalize line endings (`\r\n` -> `\n`) and trim in constant O(1) memory (`src/ingest.ts`) before hashing the **complete** content.
+   - Re-sharing identical normalized content in the same mode, format, and destination identity (`destKey`) reuses the existing record and URL without creating duplicates. Legacy v0.8.x external records lacking `destKey`/`putUrl` use `legacy-unknown` and are excluded from automatic reuse.
+   - Keep chat Markdown headers deterministic (do NOT embed live export timestamps inside the hashed Markdown body, otherwise unchanged conversations will fail to deduplicate).
 4. **Default date-folder organization**:
    - Shares default to time folders (`YYYY-MM-DD`, configurable via `folderGranularity` to `YYYY-MM-DD-HH`) in both LAN URLs (`/s/<date>/<file>`) and external HTTP PUT `{group}` placeholders.
 5. **English-native + automatic i18n**:
@@ -110,6 +124,6 @@ orca plugin install /path/to/sharepod --json
 ## Backlog Ideas
 
 1. Full local transcript readers for long **Claude Code** (`~/.claude/projects/.../*.jsonl`) and **Codex** (`~/.codex/sessions/.../*.jsonl`) sessions when `orca agent read --limit 100` reports `limited: true`.
-2. Optional share TTL / auto-expiration (e.g. 24h / 7d) and batch "Clear All" or per-date delete in the sidebar.
+2. Batch "Clear All" or per-date delete in the sidebar archive.
 3. Optional simple passcode gate per share or globally for sensitive intranet links.
 4. Additional community catalog screenshots (`screenshots` in `orca-plugin.json`) once published to a public repository.

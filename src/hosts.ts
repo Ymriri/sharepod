@@ -357,6 +357,9 @@ export function parseSshFindDocsOutput(
 
 export function buildSshReadFileCommand(remotePath: string, maxBytes: number): string {
   const qPath = shellSingleQuote(remotePath)
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    return `p=${qPath}; if [ ! -f "$p" ]; then exit 2; fi; cat -- "$p"`
+  }
   const limit = Math.max(1, Math.floor(maxBytes))
-  return `p=${qPath}; if [ ! -f "$p" ]; then exit 2; fi; sz=$(wc -c < "$p" | tr -d ' \\t\\r\\n'); if [ -z "$sz" ] || [ "$sz" -gt ${limit} ]; then exit 3; fi; cat -- "$p"`
+  return `p=${qPath}; if [ ! -f "$p" ]; then exit 2; fi; sz=$(wc -c < "$p" 2>/dev/null | tr -d ' \\t\\r\\n'); case "$sz" in ''|*[!0-9]*) ;; *) if [ "$sz" -gt ${limit} ]; then exit 3; fi;; esac; cat -- "$p"`
 }

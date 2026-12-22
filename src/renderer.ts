@@ -1,6 +1,16 @@
-// Offline zero-CDN renderer for Markdown documents, styled Conversation Threads, and Date-Directory indexes.
+// Offline zero-CDN renderer for Markdown documents, styled Conversation Threads, Date-Directory indexes,
+// and instant Large Document Shell — with in-loop structural & byte budgets (never unbounded construction).
 import { t, type UiLocale } from './i18n'
 import type { ChatTurn } from './protocol'
+
+export const MAX_RENDER_MARKDOWN_BYTES = 2 * 1024 * 1024
+export const MAX_RENDER_TURNS_BYTES = 2 * 1024 * 1024
+export const MAX_RENDER_TURNS = 2000
+export const MAX_RENDER_BLOCKS = 40_000
+export const MAX_RENDER_LINE_CHARS = 16 * 1024
+export const MAX_RENDER_HTML_BYTES = 8 * 1024 * 1024
+export const MAX_INDEX_ITEMS = 200
+export const MAX_INDEX_HTML_BYTES = 512 * 1024
 
 export function escapeHtml(input: string): string {
   return String(input || '')
@@ -11,37 +21,9 @@ export function escapeHtml(input: string): string {
 }
 
 function isSafeLinkHref(rawHref: string): boolean {
-  // Reject any C0/DEL control characters (browsers strip leading control chars in href)
   if (/[\u0000-\u001f\u007f]/.test(rawHref)) return false
   const trimmed = rawHref.trim()
   return /^(?:https?:\/\/|mailto:|\/(?!\/)|#)/i.test(trimmed)
-}
-
-function renderInline(text: string): string {
-  const inlineCode: string[] = []
-  const links: string[] = []
-
-  // 1. Stash inline code spans first so link/emphasis regexes never touch code content
-  let s = String(text || '').replace(/`([^`\n]+)`/g, (_, code: string) => {
-    inlineCode.push(`<code class="inline-code">${escapeHtml(code)}</code>`)
-    return `\x00IC_${inlineCode.length - 1}\x00`
-  })
-
-  // 2. Stash links with strict scheme allowlist before emphasis runs (so `*` in URLs is preserved)
-  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label: string, href: string) => {
-    if (!isSafeLinkHref(href)) return label
-    const safeLabel = renderEmphasis(escapeHtml(label))
-    links.push(`<a href="${escapeHtml(href.trim())}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`)
-    return `\x00LK_${links.length - 1}\x00`
-  })
-
-  // 3. Escape remaining text & apply bold/italic
-  s = renderEmphasis(escapeHtml(s))
-
-  // 4. Restore links and inline code
-  s = s.replace(/\x00LK_(\d+)\x00/g, (_, idx: string) => links[Number(idx)] ?? '')
-  s = s.replace(/\x00IC_(\d+)\x00/g, (_, idx: string) => inlineCode[Number(idx)] ?? '')
-  return s
 }
 
 function renderEmphasis(escapedText: string): string {
@@ -50,134 +32,262 @@ function renderEmphasis(escapedText: string): string {
     .replace(/\*([^*]+)\*/g, '<em>$1</em>')
 }
 
-export function renderMarkdownHtml(markdown: string, locale: UiLocale = 'en'): string {
-  const copyLabel = escapeHtml(t(locale, 'renderer.copyCode'))
-  const src = String(markdown || '').replace(/\r\n/g, '\n')
-  const rawLines = src.split('\n')
-  const lines: string[] = []
-  const blocks: string[] = []
+function renderInline(rawLine: string): string {
+  const text = rawLine.length > MAX_RENDER_LINE_CHARS ? rawLine.slice(0, MAX_RENDER_LINE_CHARS) : rawLine
+  const inlineCode: string[] = []
+  const links: string[] = []
 
-  // Line-based fenced code block extractor supporting variable-length backtick fences (``` / ```` / ...) and info strings like c++/c#
-  let idx = 0
-  while (idx < rawLines.length) {
-    const openMatch = rawLines[idx].match(/^(`{3,})([^\n]*)$/)
+  let s = text.replace(/`([^`\n]+)`/g, (_, code: string) => {
+    inlineCode.push(`<code class="inline-code">${escapeHtml(code)}</code>`)
+    return `\x00IC_${inlineCode.length - 1}\x00`
+  })
+
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label: string, href: string) => {
+    if (!isSafeLinkHref(href)) return label
+    const safeLabel = renderEmphasis(escapeHtml(label))
+    links.push(`<a href="${escapeHtml(href.trim())}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`)
+    return `\x00LK_${links.length - 1}\x00`
+  })
+
+  s = renderEmphasis(escapeHtml(s))
+  s = s.replace(/\x00LK_(\d+)\x00/g, (_, idx: string) => links[Number(idx)] ?? '')
+  s = s.replace(/\x00IC_(\d+)\x00/g, (_, idx: string) => inlineCode[Number(idx)] ?? '')
+  return s
+}
+
+function readNextLineBounded(src: string, pos: number): { line: string; nextPos: number; lineTruncated: boolean } {
+  const nl = src.indexOf('\n', pos)
+  const rawEnd = nl >= 0 ? nl : src.length
+  const nextPos = nl >= 0 ? nl + 1 : src.length
+  let sliceEnd = rawEnd
+  if (sliceEnd > pos && src.charCodeAt(sliceEnd - 1) === 13) sliceEnd -= 1
+  if (sliceEnd - pos > MAX_RENDER_LINE_CHARS) {
+    return {
+      line: src.slice(pos, pos + MAX_RENDER_LINE_CHARS),
+      nextPos,
+      lineTruncated: true
+    }
+  }
+  return { line: src.slice(pos, sliceEnd), nextPos, lineTruncated: false }
+}
+
+/**
+ * Single-pass streaming Markdown -> HTML emitter enforcing line, block, and output byte budgets IN LOOP.
+ * Never allocates intermediate split arrays or placeholder replacement passes across the full document.
+ */
+export function renderMarkdownHtmlBounded(
+  markdown: string,
+  locale: UiLocale = 'en',
+  opts: { maxOutputBytes?: number; maxBlocks?: number } = {}
+): { html: string; truncated: boolean; outputBytes: number } {
+  const copyLabel = escapeHtml(t(locale, 'renderer.copyCode'))
+  const src = String(markdown || '')
+  const maxOut = opts.maxOutputBytes ?? MAX_RENDER_HTML_BYTES
+  const maxBlocks = opts.maxBlocks ?? MAX_RENDER_BLOCKS
+
+  const out: string[] = []
+  let outputBytes = 0
+  let blockCount = 0
+  let truncated = false
+
+  const emit = (chunk: string): boolean => {
+    if (!chunk) return true
+    const chunkBytes = Buffer.byteLength(chunk, 'utf8')
+    if (outputBytes + chunkBytes > maxOut) {
+      truncated = true
+      return false
+    }
+    out.push(chunk)
+    outputBytes += chunkBytes
+    return true
+  }
+
+  let pos = 0
+  while (pos < src.length) {
+    if (blockCount >= maxBlocks) {
+      truncated = true
+      break
+    }
+    const prevPos = pos
+    const cur = readNextLineBounded(src, pos)
+    if (cur.lineTruncated) truncated = true
+    let line = cur.line
+    pos = cur.nextPos
+
+    if (!line.trim()) continue
+    blockCount += 1
+
+    // Fenced code block (``` / ```` / ...)
+    const openMatch = line.match(/^(`{3,})([^\n]*)$/)
     if (openMatch) {
-      const fence = openMatch[1]
+      const fenceLen = openMatch[1].length
       const info = openMatch[2].trim().split(/\s+/)[0] || 'text'
       const cleanLang = escapeHtml(info)
       const langClass = escapeHtml(info.replace(/[^A-Za-z0-9_-]/g, '-'))
-      const codeLines: string[] = []
-      idx++
-      const closeRe = new RegExp(`^\`${'{'.concat(String(fence.length), ',}')}[ \\t]*$`)
-      while (idx < rawLines.length && !closeRe.test(rawLines[idx])) {
-        codeLines.push(rawLines[idx])
-        idx++
+      if (
+        !emit(
+          `<div class="code-wrap"><div class="code-bar"><span class="code-lang">${cleanLang}</span><button class="copy-code-btn" type="button" onclick="copyCode(this)">${copyLabel}</button></div><pre><code class="lang-${langClass}">`
+        )
+      ) {
+        break
       }
-      if (idx < rawLines.length) idx++
-      const codeBody = codeLines.join('\n') + (codeLines.length ? '\n' : '')
-      blocks.push(
-        `<div class="code-wrap"><div class="code-bar"><span class="code-lang">${cleanLang}</span><button class="copy-code-btn" type="button" onclick="copyCode(this)">${copyLabel}</button></div><pre><code class="lang-${langClass}">${escapeHtml(codeBody)}</code></pre></div>`
-      )
-      lines.push(`\x00BLK_${blocks.length - 1}\x00`)
+      const closeRe = new RegExp(`^\`${'{'.concat(String(fenceLen), ',}')}[ \\t]*$`)
+      let closedClean = false
+      while (pos < src.length) {
+        const cPrev = pos
+        const codeCur = readNextLineBounded(src, pos)
+        if (codeCur.lineTruncated) truncated = true
+        pos = codeCur.nextPos
+        if (closeRe.test(codeCur.line)) {
+          closedClean = true
+          break
+        }
+        if (!emit(`${escapeHtml(codeCur.line)}\n`)) {
+          closedClean = true
+          break
+        }
+        if (pos <= cPrev) {
+          truncated = true
+          break
+        }
+      }
+      emit('</code></pre></div>\n')
+      if (truncated && !closedClean) break
       continue
     }
-    lines.push(rawLines[idx])
-    idx++
-  }
 
-  const out: string[] = []
-  let i = 0
-  while (i < lines.length) {
-    const line = lines[i]
-    const blk = line.trim().match(/^\x00BLK_(\d+)\x00$/)
-    if (blk) {
-      out.push(blocks[Number(blk[1])])
-      i++
-      continue
-    }
-    if (!line.trim()) {
-      i++
-      continue
-    }
     const h = line.match(/^(#{1,6})\s+(.*)$/)
     if (h) {
-      out.push(`<h${h[1].length}>${renderInline(h[2])}</h${h[1].length}>`)
-      i++
+      if (!emit(`<h${h[1].length}>${renderInline(h[2])}</h${h[1].length}>\n`)) break
       continue
     }
+
     if (/^---+$/.test(line.trim())) {
-      out.push('<hr/>')
-      i++
+      if (!emit('<hr/>\n')) break
       continue
     }
+
     if (line.startsWith('>')) {
-      const bq: string[] = []
-      while (i < lines.length && lines[i].startsWith('>')) {
-        bq.push(renderInline(lines[i].replace(/^>\s?/, '')))
-        i++
+      let ok = emit('<blockquote>')
+      let firstLine = true
+      while (ok) {
+        const piece = `${firstLine ? '' : '<br/>'}${renderInline(line.replace(/^>\s?/, ''))}`
+        firstLine = false
+        ok = emit(piece)
+        if (!ok || pos >= src.length || blockCount >= maxBlocks) break
+        const peek = readNextLineBounded(src, pos)
+        if (!peek.line.startsWith('>')) break
+        if (peek.lineTruncated) truncated = true
+        pos = peek.nextPos
+        line = peek.line
+        blockCount += 1
       }
-      out.push(`<blockquote>${bq.join('<br/>')}</blockquote>`)
+      emit('</blockquote>\n')
+      if (!ok) break
       continue
     }
-    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
-      const parseRow = (r: string) =>
-        r
-          .trim()
-          .replace(/^\||\|$/g, '')
-          .split('|')
-          .map((c) => c.trim())
-      const headers = parseRow(line)
-      i += 2
-      let html =
-        '<div class="table-wrap"><table><thead><tr>' +
-        headers.map((c) => `<th>${renderInline(c)}</th>`).join('') +
-        '</tr></thead><tbody>'
-      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
-        html += '<tr>' + parseRow(lines[i]).map((c) => `<td>${renderInline(c)}</td>`).join('') + '</tr>'
-        i++
+
+    // Tables (peek next line without splitting entire document)
+    if (line.includes('|') && pos < src.length) {
+      const sepPeek = readNextLineBounded(src, pos)
+      if (/^\s*\|?[\s:-]+\|[\s|:-]*$/.test(sepPeek.line)) {
+        const parseRow = (r: string) =>
+          r
+            .trim()
+            .replace(/^\||\|$/g, '')
+            .split('|')
+            .slice(0, 64)
+            .map((c) => c.trim())
+        const headers = parseRow(line)
+        pos = sepPeek.nextPos
+        let ok = emit(
+          '<div class="table-wrap"><table><thead><tr>' +
+            headers.map((c) => `<th>${renderInline(c)}</th>`).join('') +
+            '</tr></thead><tbody>'
+        )
+        while (ok && pos < src.length && blockCount < maxBlocks) {
+          const rowPeek = readNextLineBounded(src, pos)
+          if (!rowPeek.line.includes('|') || !rowPeek.line.trim()) break
+          if (rowPeek.lineTruncated) truncated = true
+          pos = rowPeek.nextPos
+          blockCount += 1
+          ok = emit('<tr>' + parseRow(rowPeek.line).map((c) => `<td>${renderInline(c)}</td>`).join('') + '</tr>')
+        }
+        emit('</tbody></table></div>\n')
+        if (!ok) break
+        continue
       }
-      out.push(html + '</tbody></table></div>')
-      continue
     }
+
     if (/^\s*[-*+]\s+/.test(line)) {
-      let html = '<ul>'
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-        const body = lines[i].replace(/^\s*[-*+]\s+/, '')
+      let ok = emit('<ul>')
+      const emitLi = (rawLi: string) => {
+        const body = rawLi.replace(/^\s*[-*+]\s+/, '')
         const chkDone = body.match(/^\[x\]\s+(.*)$/i)
         const chkOpen = body.match(/^\[ \]\s+(.*)$/)
-        if (chkDone) {
-          html += `<li><span class="chk done">✓</span> ${renderInline(chkDone[1])}</li>`
-        } else if (chkOpen) {
-          html += `<li><span class="chk">○</span> ${renderInline(chkOpen[1])}</li>`
-        } else {
-          html += `<li>${renderInline(body)}</li>`
-        }
-        i++
+        if (chkDone) return emit(`<li><span class="chk done">✓</span> ${renderInline(chkDone[1])}</li>`)
+        if (chkOpen) return emit(`<li><span class="chk">○</span> ${renderInline(chkOpen[1])}</li>`)
+        return emit(`<li>${renderInline(body)}</li>`)
       }
-      out.push(html + '</ul>')
+      ok = ok && emitLi(line)
+      while (ok && pos < src.length && blockCount < maxBlocks) {
+        const peek = readNextLineBounded(src, pos)
+        if (!/^\s*[-*+]\s+/.test(peek.line)) break
+        if (peek.lineTruncated) truncated = true
+        pos = peek.nextPos
+        blockCount += 1
+        ok = emitLi(peek.line)
+      }
+      emit('</ul>\n')
+      if (!ok) break
       continue
     }
+
     if (/^\s*\d+\.\s+/.test(line)) {
-      let html = '<ol>'
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        html += `<li>${renderInline(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`
-        i++
+      let ok = emit(`<ol><li>${renderInline(line.replace(/^\s*\d+\.\s+/, ''))}</li>`)
+      while (ok && pos < src.length && blockCount < maxBlocks) {
+        const peek = readNextLineBounded(src, pos)
+        if (!/^\s*\d+\.\s+/.test(peek.line)) break
+        if (peek.lineTruncated) truncated = true
+        pos = peek.nextPos
+        blockCount += 1
+        ok = emit(`<li>${renderInline(peek.line.replace(/^\s*\d+\.\s+/, ''))}</li>`)
       }
-      out.push(html + '</ol>')
+      emit('</ol>\n')
+      if (!ok) break
       continue
     }
-    const para: string[] = []
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !/^(#{1,6}\s|>|---+$|\s*[-*+]\s|\s*\d+\.\s|\x00BLK_)/.test(lines[i])
-    ) {
-      para.push(renderInline(lines[i]))
-      i++
+
+    // Paragraph (emit incrementally per line so output byte budget stops immediately even on huge single paragraphs!)
+    let ok = emit('<p>')
+    let firstPara = true
+    while (ok) {
+      const piece = `${firstPara ? '' : '<br/>'}${renderInline(line)}`
+      firstPara = false
+      ok = emit(piece)
+      if (!ok || pos >= src.length || blockCount >= maxBlocks) break
+      const peek = readNextLineBounded(src, pos)
+      if (!peek.line.trim() || /^(#{1,6}\s|>|---+$|`{3,}|\s*[-*+]\s|\s*\d+\.\s)/.test(peek.line)) break
+      if (peek.lineTruncated) truncated = true
+      pos = peek.nextPos
+      line = peek.line
+      blockCount += 1
     }
-    out.push(`<p>${para.join('<br/>')}</p>`)
+    emit('</p>\n')
+    if (!ok) break
+
+    // Forward-progress guard
+    if (pos <= prevPos) {
+      truncated = true
+      break
+    }
   }
-  return out.join('\n').replace(/\x00BLK_(\d+)\x00/g, (_, bIdx: string) => blocks[Number(bIdx)] ?? '')
+
+  return { html: out.join(''), truncated, outputBytes }
+}
+
+export function renderMarkdownHtml(markdown: string, locale: UiLocale = 'en'): string {
+  return renderMarkdownHtmlBounded(markdown, locale).html
 }
 
 const SHARED_STYLES = `
@@ -287,6 +397,7 @@ body {
 .md li { margin: 4px 0; }
 .chk { display: inline-block; width: 16px; text-align: center; font-weight: 700; color: var(--muted); }
 .chk.done { color: #16a34a; }
+.warn-bar { padding: 10px 14px; border-radius: 8px; background: var(--accent-soft); border: 1px solid var(--accent-border); font-size: 13px; margin-bottom: 12px; }
 `
 
 function buildSharedScript(locale: UiLocale): string {
@@ -336,6 +447,30 @@ function copyCode(btn) {
 `
 }
 
+function formatByteLabel(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${Math.floor(bytes)} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+/**
+ * Instant < 4 KiB offline shell for documents exceeding render budgets (zero parent links!).
+ */
+export function renderLargeDocumentShell(opts: {
+  group: string
+  filename: string
+  size: number
+  locale?: UiLocale
+}): string {
+  const locale: UiLocale = opts.locale ?? 'en'
+  const qg = encodeURIComponent(opts.group)
+  const qf = encodeURIComponent(opts.filename)
+  const labelName = opts.filename.length > 64 ? `${opts.filename.slice(0, 63)}…` : opts.filename
+  const sizeText = formatByteLabel(opts.size)
+  return `<!doctype html><html lang="${escapeHtml(t(locale, 'renderer.htmlLang'))}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(labelName)} — SharePod</title><style>body{margin:0;font-family:-apple-system,sans-serif;background:#f4f6f9;color:#0f172a}.b{background:#fff;border-bottom:1px solid #e2e8f0;padding:8px 14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.s{flex:1}.a{border:1px solid #cbd5e1;color:#0f172a;border-radius:6px;padding:4px 9px;font-size:12px;text-decoration:none}.p{background:#2563eb;color:#fff;border-color:#2563eb}.w{max-width:960px;margin:16px auto;padding:0 12px}.c{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:14px}iframe{width:100%;height:65vh;border:1px solid #e2e8f0;border-radius:6px;margin-top:10px;background:#fff}</style></head><body><header class="b"><span>${escapeHtml(opts.group)} / <strong>${escapeHtml(labelName)}</strong></span><span class="s"></span><a class="a" href="/preview/${qg}/${qf}">${escapeHtml(t(locale, 'renderer.viewPreview'))}</a><a class="a" href="/raw/${qg}/${qf}">${escapeHtml(t(locale, 'renderer.viewRaw'))}</a><a class="a p" href="/download/${qg}/${qf}">${escapeHtml(t(locale, 'renderer.downloadFile'))}</a></header><main class="w"><section class="c"><h1 style="margin:0 0 6px;font-size:15px">${escapeHtml(t(locale, 'renderer.largeShellTitle'))}</h1><p style="margin:0;color:#64748b;font-size:12.5px">${escapeHtml(t(locale, 'renderer.largeShellHint', { size: sizeText }))}</p><iframe src="/preview/${qg}/${qf}" title="${escapeHtml(t(locale, 'renderer.viewPreview'))}"></iframe></section></main></body></html>`
+}
+
 export function renderChatPage(opts: {
   id: string
   group: string
@@ -355,37 +490,55 @@ export function renderChatPage(opts: {
   const qf = encodeURIComponent(opts.filename)
 
   const tocItems: string[] = []
+  const turnParts: string[] = []
   let qIndex = 0
+  let totalHtmlBytes = 0
+  let truncated = opts.turns.length > MAX_RENDER_TURNS
+  const renderCount = Math.min(opts.turns.length, MAX_RENDER_TURNS)
 
-  const turnCards = opts.turns.length
-    ? opts.turns
-        .map((turn, idx) => {
-          const isUser = turn.role === 'user'
-          let anchorId = `turn-${idx + 1}`
-          if (isUser) {
-            qIndex++
-            anchorId = `q-${qIndex}`
-            const collapsed = turn.text.replace(/\s+/g, ' ').trim()
-            const preview = collapsed.slice(0, 46)
-            tocItems.push(
-              `<li><a href="#${anchorId}"><span class="toc-idx">Q${qIndex}</span><span>${escapeHtml(preview)}${collapsed.length > 46 ? '…' : ''}</span></a></li>`
-            )
-          }
-          const avatar = isUser ? '👤' : '🤖'
-          const roleLabel = isUser
-            ? escapeHtml(t(locale, 'renderer.roleUser'))
-            : escapeHtml(t(locale, 'renderer.roleAi', { agent: opts.agent || 'Assistant' }))
-          return `<article id="${anchorId}" class="turn ${isUser ? 'turn-user' : 'turn-ai'}">
-            <div class="turn-head">
-              <span class="avatar ${isUser ? 'av-user' : 'av-ai'}">${avatar}</span>
-              <span class="role-name">${roleLabel}</span>
-              <span class="turn-num">#${idx + 1}</span>
-            </div>
-            <div class="turn-body md">${renderMarkdownHtml(turn.text, locale)}</div>
-          </article>`
-        })
-        .join('\n')
+  for (let idx = 0; idx < renderCount; idx++) {
+    const remainingBudget = MAX_RENDER_HTML_BYTES - totalHtmlBytes
+    if (remainingBudget <= 1024) {
+      truncated = true
+      break
+    }
+    const turn = opts.turns[idx]
+    const isUser = turn.role === 'user'
+    let anchorId = `turn-${idx + 1}`
+    if (isUser) {
+      qIndex += 1
+      anchorId = `q-${qIndex}`
+      const collapsed = turn.text.slice(0, 200).replace(/\s+/g, ' ').trim()
+      const preview = collapsed.slice(0, 46)
+      tocItems.push(
+        `<li><a href="#${anchorId}"><span class="toc-idx">Q${qIndex}</span><span>${escapeHtml(preview)}${collapsed.length > 46 ? '…' : ''}</span></a></li>`
+      )
+    }
+    const avatar = isUser ? '👤' : '🤖'
+    const roleLabel = isUser
+      ? escapeHtml(t(locale, 'renderer.roleUser'))
+      : escapeHtml(t(locale, 'renderer.roleAi', { agent: opts.agent || 'Assistant' }))
+    const body = renderMarkdownHtmlBounded(turn.text, locale, { maxOutputBytes: Math.max(512, remainingBudget - 512) })
+    if (body.truncated) truncated = true
+    const card = `<article id="${anchorId}" class="turn ${isUser ? 'turn-user' : 'turn-ai'}">
+      <div class="turn-head">
+        <span class="avatar ${isUser ? 'av-user' : 'av-ai'}">${avatar}</span>
+        <span class="role-name">${roleLabel}</span>
+        <span class="turn-num">#${idx + 1}</span>
+      </div>
+      <div class="turn-body md">${body.html}</div>
+    </article>`
+    turnParts.push(card)
+    totalHtmlBytes += Buffer.byteLength(card, 'utf8')
+    if (truncated && totalHtmlBytes >= MAX_RENDER_HTML_BYTES - 1024) break
+  }
+
+  const turnCards = turnParts.length
+    ? turnParts.join('\n')
     : `<div class="empty">${escapeHtml(t(locale, 'renderer.emptyChat'))}</div>`
+  const truncBanner = truncated
+    ? `<div class="warn-bar">${escapeHtml(t(locale, 'renderer.renderTruncatedNote'))}</div>`
+    : ''
 
   const tocHtml = tocItems.length
     ? `<aside class="toc">
@@ -466,6 +619,7 @@ ${SHARED_STYLES}
         <span>🕒 ${escapeHtml(t(locale, 'renderer.metaSharedAt', { time: timeStr }))}</span>
       </div>
     </section>
+    ${truncBanner}
     ${turnCards}
   </main>
 </div>
@@ -487,10 +641,33 @@ export function renderSharePage(opts: {
   const dateLocale = t(locale, 'renderer.dateLocale')
   const title = `${opts.group} / ${opts.filename}`
   const timeStr = new Date(opts.createdAt).toLocaleString(dateLocale, { hour12: false })
-  const bodyHtml =
-    opts.format === 'md'
-      ? `<div class="md">${renderMarkdownHtml(opts.content, locale)}</div>`
-      : `<pre class="raw-view">${escapeHtml(opts.content)}</pre>`
+  let bodyHtml = ''
+  let truncated = false
+  if (opts.format === 'md') {
+    const rendered = renderMarkdownHtmlBounded(opts.content, locale)
+    bodyHtml = `<div class="md">${rendered.html}</div>`
+    truncated = rendered.truncated
+  } else {
+    const parts: string[] = []
+    let bytes = 0
+    let pos = 0
+    while (pos < opts.content.length) {
+      const next = Math.min(opts.content.length, pos + MAX_RENDER_LINE_CHARS)
+      const escaped = escapeHtml(opts.content.slice(pos, next))
+      const eb = Buffer.byteLength(escaped, 'utf8')
+      if (bytes + eb > MAX_RENDER_HTML_BYTES || pos >= MAX_RENDER_MARKDOWN_BYTES) {
+        truncated = true
+        break
+      }
+      parts.push(escaped)
+      bytes += eb
+      pos = next
+    }
+    bodyHtml = `<pre class="raw-view">${parts.join('')}</pre>`
+  }
+  const truncBanner = truncated
+    ? `<div class="warn-bar">${escapeHtml(t(locale, 'renderer.renderTruncatedNote'))}</div>`
+    : ''
   const qg = encodeURIComponent(opts.group)
   const qf = encodeURIComponent(opts.filename)
 
@@ -520,7 +697,7 @@ ${SHARED_STYLES}
   <a class="btn primary" href="/download/${qg}/${qf}">${escapeHtml(t(locale, 'renderer.downloadFile'))}</a>
 </header>
 <main class="doc-wrap">
-  <article class="doc-card">${bodyHtml}</article>
+  <article class="doc-card">${truncBanner}${bodyHtml}</article>
 </main>
 ${buildSharedScript(locale)}
 </body>
@@ -528,7 +705,7 @@ ${buildSharedScript(locale)}
 }
 
 export function renderIndexPage(
-  items: Array<{
+  items: ReadonlyArray<{
     id: string
     group: string
     filename: string
@@ -541,40 +718,56 @@ export function renderIndexPage(
 ): string {
   const dateLocale = t(locale, 'renderer.dateLocale')
   const scoped = filterGroup ? items.filter((it) => it.group === filterGroup) : items
-  const byGroup = new Map<string, typeof scoped>()
-  for (const it of scoped) {
+  const capped = scoped.slice(0, MAX_INDEX_ITEMS)
+  const byGroup = new Map<string, typeof capped>()
+  for (const it of capped) {
     const g = it.group || 'default'
     const list = byGroup.get(g) || []
     list.push(it)
     byGroup.set(g, list)
   }
 
-  const sections = byGroup.size
-    ? Array.from(byGroup.entries())
-        .map(([g, list]) => {
-          const qg = encodeURIComponent(g)
-          const rows = list
-            .map((it) => {
-              const qf = encodeURIComponent(it.filename)
-              const icon = it.sourceKind === 'chat' ? '💬' : '📄'
-              const label = it.chatMeta?.title || it.filename
-              const badge = it.chatMeta
-                ? `<span class="pill">${escapeHtml(t(locale, 'renderer.indexChatBadge', { agent: it.chatMeta.agent, count: it.chatMeta.messageCount }))}</span>`
-                : ''
-              return `<li class="idx-row">
-                <a class="idx-link" href="/s/${qg}/${qf}">${icon} ${escapeHtml(label)}</a>
-                ${badge}
-                <span class="spacer"></span>
-                <span class="muted">${escapeHtml(new Date(it.createdAt).toLocaleString(dateLocale, { hour12: false }))}</span>
-                <a class="btn" href="/download/${qg}/${qf}">${escapeHtml(t(locale, 'renderer.downloadShort'))}</a>
-              </li>`
-            })
-            .join('\n')
-          return `<section class="dir-card"><h2>📁 <a href="/d/${qg}/">${escapeHtml(g)}/</a> <span class="muted">(${list.length})</span></h2><ul class="idx-list">${rows}</ul></section>`
-        })
-        .join('\n')
-    : `<div class="dir-card muted">${escapeHtml(t(locale, 'renderer.indexEmpty'))}</div>`
+  let usedBytes = 0
+  let shownCount = 0
+  const sectionParts: string[] = []
+  for (const [g, list] of byGroup.entries()) {
+    const qg = encodeURIComponent(g)
+    const rowParts: string[] = []
+    for (const it of list) {
+      const qf = encodeURIComponent(it.filename)
+      const icon = it.sourceKind === 'chat' ? '💬' : '📄'
+      const label = (it.chatMeta?.title || it.filename).slice(0, 160)
+      const badge = it.chatMeta
+        ? `<span class="pill">${escapeHtml(t(locale, 'renderer.indexChatBadge', { agent: it.chatMeta.agent, count: it.chatMeta.messageCount }))}</span>`
+        : ''
+      const row = `<li class="idx-row">
+        <a class="idx-link" href="/s/${qg}/${qf}">${icon} ${escapeHtml(label)}</a>
+        ${badge}
+        <span class="spacer"></span>
+        <span class="muted">${escapeHtml(new Date(it.createdAt).toLocaleString(dateLocale, { hour12: false }))}</span>
+        <a class="btn" href="/download/${qg}/${qf}">${escapeHtml(t(locale, 'renderer.downloadShort'))}</a>
+      </li>`
+      const rowBytes = Buffer.byteLength(row, 'utf8')
+      if (usedBytes + rowBytes > MAX_INDEX_HTML_BYTES) break
+      rowParts.push(row)
+      usedBytes += rowBytes
+      shownCount += 1
+    }
+    if (rowParts.length > 0) {
+      sectionParts.push(
+        `<section class="dir-card"><h2>📁 <a href="/d/${qg}/">${escapeHtml(g)}/</a> <span class="muted">(${list.length})</span></h2><ul class="idx-list">${rowParts.join('\n')}</ul></section>`
+      )
+    }
+    if (usedBytes >= MAX_INDEX_HTML_BYTES) break
+  }
 
+  const sections = sectionParts.length
+    ? sectionParts.join('\n')
+    : `<div class="dir-card muted">${escapeHtml(t(locale, 'renderer.indexEmpty'))}</div>`
+  const truncNotice =
+    scoped.length > shownCount
+      ? `<div class="warn-bar">${escapeHtml(t(locale, 'renderer.indexTruncated', { shown: shownCount, total: scoped.length }))}</div>`
+      : ''
   const heading = filterGroup ? `📁 ${escapeHtml(filterGroup)}/` : escapeHtml(t(locale, 'renderer.indexTitle'))
 
   return `<!doctype html>
@@ -603,7 +796,7 @@ ${SHARED_STYLES}
   <span class="spacer"></span>
   <button class="btn" type="button" onclick="toggleTheme()">${escapeHtml(t(locale, 'renderer.toggleTheme'))}</button>
 </header>
-<main class="idx-wrap">${sections}</main>
+<main class="idx-wrap">${truncNotice}${sections}</main>
 ${buildSharedScript(locale)}
 </body>
 </html>`

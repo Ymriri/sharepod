@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "sharepod",
   "name": "SharePod",
-  "version": "0.7.0",
+  "version": "0.9.0",
   "description": "Share a conversation, document, snippet, or terminal output from Orca with a single link. Teammates on your network can open it in any browser, without internet access.",
   "author": {
     "name": "Ymriri",
@@ -145,10 +145,52 @@
       {
         "key": "advertisedHost",
         "title": "Advertised LAN IP / Hostname",
-        "description": "Optional override for the host in generated LAN links. Leave blank to auto-detect your machine's IPv4 LAN address.",
+        "description": "Preferred local IP or hostname used in generated LAN links (also selectable directly in the SharePod panel). Leave blank to auto-detect.",
         "type": "string",
         "default": "",
         "placeholder": "e.g. 192.168.1.25"
+      },
+      {
+        "key": "bindSelectedIp",
+        "title": "Bind LAN Server Only to Selected IP",
+        "description": "Off by default (listens on 0.0.0.0 so switching IPs keeps older links reachable). Enable to listen exclusively on the selected local IPv4 address.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "storageDir",
+        "title": "Share Storage Directory",
+        "description": "Local disk folder where SharePod stores shared files and archive index. Supports ~ expansion. Leave blank to use ~/.sharepod/shares.",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/.sharepod/shares"
+      },
+      {
+        "key": "maxStorageMb",
+        "title": "Max Storage Capacity (MB)",
+        "description": "Maximum total disk capacity in MB for stored LAN shares. Oldest shares are automatically evicted when exceeded. Set to 0 for unlimited.",
+        "type": "integer",
+        "default": 512,
+        "minimum": 0,
+        "maximum": 1048576
+      },
+      {
+        "key": "maxStagingMb",
+        "title": "Max Staging Capacity (MB)",
+        "description": "Maximum aggregate temporary disk capacity in MB for in-flight uploads, SSH streams, transcript exports, and external PUT staging. Set to 0 to enforce only the 64 MB free-disk reserve.",
+        "type": "integer",
+        "default": 1024,
+        "minimum": 0,
+        "maximum": 1048576
+      },
+      {
+        "key": "expireHours",
+        "title": "Share Expiration (Hours)",
+        "description": "Automatically expire and remove shared links after this many hours (e.g. 24 = 1 day, 168 = 7 days). Set to 0 to never expire.",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 87600
       },
       {
         "key": "putUrlTemplate",

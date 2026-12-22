@@ -198,4 +198,9 @@ test('SSH doc finder command/parser and read command enforce bounds and skip hid
   assert.ok(readCmd.includes('exit 2'))
   assert.ok(readCmd.includes('exit 3'))
   assert.ok(readCmd.includes('-gt 1024'))
+
+  const unlimitedReadCmd = buildSshReadFileCommand('/srv/app/README.md', 0)
+  assert.ok(unlimitedReadCmd.includes("p='/srv/app/README.md'"))
+  assert.ok(unlimitedReadCmd.includes('exit 2'))
+  assert.ok(!unlimitedReadCmd.includes('exit 3'))
 })
