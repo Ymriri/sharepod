@@ -8,6 +8,7 @@ import {
   inferDocumentFilename,
   stripInlineEventHandlers
 } from './doc-share-editor'
+import { renderChatPage, renderMarkdownHtmlBounded, renderSharePage } from './renderer'
 
 test('detectDocumentFormat, inferDocumentFilename, and computeDocStats handle Markdown, HTML, and large prefixes in O(1)', () => {
   assert.equal(detectDocumentFormat('# Deployment Plan\n\nSteps...'), 'md')
@@ -129,5 +130,52 @@ test('connectDocumentBridge chunks large open docs with detached commit polling'
   } finally {
     bridge.dispose()
     editorHost.dispose()
+  }
+})
+
+test('renderer works in browser frames without global Buffer and parses BOM, tilde fences, tables, strike, and emphasis', () => {
+  const md = [
+    '\uFEFF# 标题 Heading',
+    '',
+    'Paragraph with **bold**, __strong__, *italic*, ***both***, ~~del~~, `code`, and [link](https://example.com).',
+    'Paragraph directly before table:',
+    '| Name | Status |',
+    '| --- | --- |',
+    '| Alpha | OK |',
+    '',
+    '~~~ts',
+    'const x = 1 < 2',
+    '~~~',
+    '',
+    '***',
+    '',
+    '- [x] done item',
+    '- [ ] open item'
+  ].join('\n')
+
+  const g = globalThis as { Buffer?: typeof Buffer }
+  const origBuffer = g.Buffer
+  g.Buffer = undefined
+  try {
+    const out = renderMarkdownHtmlBounded(md, 'zh')
+    assert.equal(out.truncated, false)
+    assert.ok(out.html.includes('<h1>标题 Heading</h1>'))
+    assert.ok(out.html.includes('<strong>bold</strong>'))
+    assert.ok(out.html.includes('<strong>strong</strong>'))
+    assert.ok(out.html.includes('<em>italic</em>'))
+    assert.ok(out.html.includes('<strong><em>both</em></strong>'))
+    assert.ok(out.html.includes('<del>del</del>'))
+    assert.ok(out.html.includes('<code class="inline-code">code</code>'))
+    assert.ok(out.html.includes('<table>'))
+    assert.ok(out.html.includes('const x = 1 &lt; 2'))
+    assert.ok(out.html.includes('<hr/>'))
+    assert.ok(out.html.includes('class="chk done"'))
+
+    const page = renderSharePage({ id: 'p1', group: '2026-12-23', filename: 'demo.md', format: 'md', content: md, createdAt: 1700000000000, locale: 'zh' })
+    assert.ok(page.includes('<h1>标题 Heading</h1>'))
+    const chat = renderChatPage({ id: 'c1', group: '2026-12-23', filename: 'chat.md', title: 'Chat', agent: 'codex', sessionId: 's1', turns: [{ role: 'user', text: md }], createdAt: 1700000000000, locale: 'zh' })
+    assert.ok(chat.includes('<h1>标题 Heading</h1>'))
+  } finally {
+    g.Buffer = origBuffer
   }
 })

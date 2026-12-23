@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "sharepod",
   "name": "SharePod",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Share a conversation, document, snippet, or terminal output from Orca with a single link. Teammates on your network can open it in any browser, without internet access.",
   "author": {
     "name": "Ymriri",

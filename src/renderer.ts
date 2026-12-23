@@ -26,9 +26,42 @@ function isSafeLinkHref(rawHref: string): boolean {
   return /^(?:https?:\/\/|mailto:|\/(?!\/)|#)/i.test(trimmed)
 }
 
+const _utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
+
+function utf8ByteLength(text: string): number {
+  if (!text) return 0
+  if (typeof Buffer !== 'undefined' && typeof Buffer.byteLength === 'function') {
+    return Buffer.byteLength(text, 'utf8')
+  }
+  if (_utf8Encoder) {
+    return _utf8Encoder.encode(text).length
+  }
+  let bytes = 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        i += 1
+      } else {
+        bytes += 3
+      }
+    } else {
+      bytes += 3
+    }
+  }
+  return bytes
+}
+
 function renderEmphasis(escapedText: string): string {
   return escapedText
+    .replace(/~~([^~]+)~~/g, '<del>$1</del>')
+    .replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(?<![A-Za-z0-9])__([^_]+)__(?![A-Za-z0-9])/g, '<strong>$1</strong>')
     .replace(/\*([^*]+)\*/g, '<em>$1</em>')
 }
 
@@ -81,7 +114,7 @@ export function renderMarkdownHtmlBounded(
   opts: { maxOutputBytes?: number; maxBlocks?: number } = {}
 ): { html: string; truncated: boolean; outputBytes: number } {
   const copyLabel = escapeHtml(t(locale, 'renderer.copyCode'))
-  const src = String(markdown || '')
+  const src = String(markdown || '').replace(/^\uFEFF/, '')
   const maxOut = opts.maxOutputBytes ?? MAX_RENDER_HTML_BYTES
   const maxBlocks = opts.maxBlocks ?? MAX_RENDER_BLOCKS
 
@@ -92,7 +125,7 @@ export function renderMarkdownHtmlBounded(
 
   const emit = (chunk: string): boolean => {
     if (!chunk) return true
-    const chunkBytes = Buffer.byteLength(chunk, 'utf8')
+    const chunkBytes = utf8ByteLength(chunk)
     if (outputBytes + chunkBytes > maxOut) {
       truncated = true
       return false
@@ -117,9 +150,10 @@ export function renderMarkdownHtmlBounded(
     if (!line.trim()) continue
     blockCount += 1
 
-    // Fenced code block (``` / ```` / ...)
-    const openMatch = line.match(/^(`{3,})([^\n]*)$/)
+    // Fenced code block (``` / ```` / ~~~ / ~~~~ with up to 3 leading spaces)
+    const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})([^\n]*)$/)
     if (openMatch) {
+      const fenceChar = openMatch[1][0]
       const fenceLen = openMatch[1].length
       const info = openMatch[2].trim().split(/\s+/)[0] || 'text'
       const cleanLang = escapeHtml(info)
@@ -131,7 +165,7 @@ export function renderMarkdownHtmlBounded(
       ) {
         break
       }
-      const closeRe = new RegExp(`^\`${'{'.concat(String(fenceLen), ',}')}[ \\t]*$`)
+      const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`)
       let closedClean = false
       while (pos < src.length) {
         const cPrev = pos
@@ -162,7 +196,7 @@ export function renderMarkdownHtmlBounded(
       continue
     }
 
-    if (/^---+$/.test(line.trim())) {
+    if (/^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line)) {
       if (!emit('<hr/>\n')) break
       continue
     }
@@ -267,7 +301,17 @@ export function renderMarkdownHtmlBounded(
       ok = emit(piece)
       if (!ok || pos >= src.length || blockCount >= maxBlocks) break
       const peek = readNextLineBounded(src, pos)
-      if (!peek.line.trim() || /^(#{1,6}\s|>|---+$|`{3,}|\s*[-*+]\s|\s*\d+\.\s)/.test(peek.line)) break
+      const peekStartsTable =
+        peek.line.includes('|') &&
+        peek.nextPos < src.length &&
+        /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(readNextLineBounded(src, peek.nextPos).line)
+      if (
+        !peek.line.trim() ||
+        peekStartsTable ||
+        /^(#{1,6}\s|>| {0,3}(?:`{3,}|~{3,})| {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$|\s*[-*+]\s|\s*\d+\.\s)/.test(peek.line)
+      ) {
+        break
+      }
       if (peek.lineTruncated) truncated = true
       pos = peek.nextPos
       line = peek.line
@@ -529,7 +573,7 @@ export function renderChatPage(opts: {
       <div class="turn-body md">${body.html}</div>
     </article>`
     turnParts.push(card)
-    totalHtmlBytes += Buffer.byteLength(card, 'utf8')
+    totalHtmlBytes += utf8ByteLength(card)
     if (truncated && totalHtmlBytes >= MAX_RENDER_HTML_BYTES - 1024) break
   }
 
@@ -654,7 +698,7 @@ export function renderSharePage(opts: {
     while (pos < opts.content.length) {
       const next = Math.min(opts.content.length, pos + MAX_RENDER_LINE_CHARS)
       const escaped = escapeHtml(opts.content.slice(pos, next))
-      const eb = Buffer.byteLength(escaped, 'utf8')
+      const eb = utf8ByteLength(escaped)
       if (bytes + eb > MAX_RENDER_HTML_BYTES || pos >= MAX_RENDER_MARKDOWN_BYTES) {
         truncated = true
         break
@@ -747,7 +791,7 @@ export function renderIndexPage(
         <span class="muted">${escapeHtml(new Date(it.createdAt).toLocaleString(dateLocale, { hour12: false }))}</span>
         <a class="btn" href="/download/${qg}/${qf}">${escapeHtml(t(locale, 'renderer.downloadShort'))}</a>
       </li>`
-      const rowBytes = Buffer.byteLength(row, 'utf8')
+      const rowBytes = utf8ByteLength(row)
       if (usedBytes + rowBytes > MAX_INDEX_HTML_BYTES) break
       rowParts.push(row)
       usedBytes += rowBytes

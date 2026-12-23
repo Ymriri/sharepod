@@ -139,20 +139,28 @@ async function startWorker(
   activate(mock.orcaApi as unknown as Parameters<typeof activate>[0])
 }
 
-test('dry-run activate() does not create index.json, empty orphan V2 index recovers cleanly, and non-empty orphan index still fails closed', async () => {
+test('dry-run activate() does not create index.json, valid orphan V2 index re-links after reinstall, and corrupt/migrating orphan index fails closed', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'sharepod-e2e-init-'))
   const dryDir = path.join(root, 'dry')
-  const emptyDir = path.join(root, 'empty-orphan')
-  const nonEmptyDir = path.join(root, 'nonempty-orphan')
-  await fs.mkdir(path.join(emptyDir, 'blobs'), { recursive: true })
-  await fs.writeFile(path.join(emptyDir, 'index.json'), JSON.stringify({ version: 2, items: [] }), 'utf8')
-  await fs.mkdir(path.join(nonEmptyDir, 'blobs'), { recursive: true })
+  const validOrphanDir = path.join(root, 'valid-orphan')
+  const invalidOrphanDir = path.join(root, 'invalid-orphan')
+  const migratingOrphanDir = path.join(root, 'migrating-orphan')
+  await fs.mkdir(path.join(validOrphanDir, 'blobs'), { recursive: true })
   await fs.writeFile(
-    path.join(nonEmptyDir, 'index.json'),
+    path.join(validOrphanDir, 'index.json'),
     JSON.stringify({
       version: 2,
       items: [{ id: 'keep0001', group: '2026-12-22', filename: 'keep.md', format: 'md', mode: 'builtin-lan', url: 'http://x', rawUrl: 'http://x', downloadUrl: 'http://x', size: 10, createdAt: 1 }]
     }),
+    'utf8'
+  )
+  await fs.mkdir(path.join(invalidOrphanDir, 'blobs'), { recursive: true })
+  await fs.writeFile(path.join(invalidOrphanDir, 'index.json'), JSON.stringify({ version: 2, items: [{ bad: true }] }), 'utf8')
+  await fs.mkdir(path.join(migratingOrphanDir, 'blobs'), { recursive: true })
+  await fs.writeFile(path.join(migratingOrphanDir, 'index.json'), JSON.stringify({ version: 2, items: [] }), 'utf8')
+  await fs.writeFile(
+    path.join(migratingOrphanDir, '.migration-pending.json'),
+    JSON.stringify({ version: 1, migrationId: 'm1', sourceDir: invalidOrphanDir, targetDir: migratingOrphanDir, sourcePointerFingerprint: 'none', startedAt: 1 }),
     'utf8'
   )
 
@@ -164,22 +172,31 @@ test('dry-run activate() does not create index.json, empty orphan V2 index recov
     await assert.rejects(() => fs.access(path.join(dryDir, 'index.json')))
     await deactivate()
 
-    // 2. Empty orphan V2 index.json with empty blobs/ adopts cleanly & writes pointer
-    const emptyOrca = createMockOrca()
-    const emptyStore = createShareStore(emptyOrca.orcaApi as unknown as Parameters<typeof createShareStore>[0], emptyDir)
-    await emptyStore.init({ directory: emptyDir, maxStorageBytes: 0, maxStagingBytes: 64 * 1024 * 1024, expireHours: 0 })
-    assert.equal((emptyOrca.storageData[STORAGE_ITEMS] as { version: number; dir: string }).version, 2)
-    assert.equal(emptyStore.getSnapshot().items.length, 0)
-    await emptyStore.close()
+    // 2. Valid orphan V2 index.json (e.g. after uninstall/reinstall) re-links cleanly & preserves existing items!
+    const validOrca = createMockOrca()
+    const validStore = createShareStore(validOrca.orcaApi as unknown as Parameters<typeof createShareStore>[0], validOrphanDir)
+    await validStore.init({ directory: validOrphanDir, maxStorageBytes: 0, maxStagingBytes: 64 * 1024 * 1024, expireHours: 0 })
+    assert.equal((validOrca.storageData[STORAGE_ITEMS] as { version: number; dir: string }).version, 2)
+    assert.equal(validStore.getSnapshot().items.length, 1)
+    assert.equal(validStore.getSnapshot().items[0].id, 'keep0001')
+    await validStore.close()
 
-    // 3. Non-empty orphan index.json without Orca pointer MUST still fail closed!
-    const nonEmptyOrca = createMockOrca()
-    const nonEmptyStore = createShareStore(nonEmptyOrca.orcaApi as unknown as Parameters<typeof createShareStore>[0], nonEmptyDir)
+    // 3. Invalid item schema OR interrupted .migration-pending.json without Orca pointer MUST still fail closed!
+    const invalidOrca = createMockOrca()
+    const invalidStore = createShareStore(invalidOrca.orcaApi as unknown as Parameters<typeof createShareStore>[0], invalidOrphanDir)
     await assert.rejects(
-      () => nonEmptyStore.init({ directory: nonEmptyDir, maxStorageBytes: 0, maxStagingBytes: 64 * 1024 * 1024, expireHours: 0 }),
+      () => invalidStore.init({ directory: invalidOrphanDir, maxStorageBytes: 0, maxStagingBytes: 64 * 1024 * 1024, expireHours: 0 }),
       (err: unknown) => err instanceof StoreError && err.code === 'indexCorrupt'
     )
-    await nonEmptyStore.close()
+    await invalidStore.close()
+
+    const migOrca = createMockOrca()
+    const migStore = createShareStore(migOrca.orcaApi as unknown as Parameters<typeof createShareStore>[0], migratingOrphanDir)
+    await assert.rejects(
+      () => migStore.init({ directory: migratingOrphanDir, maxStorageBytes: 0, maxStagingBytes: 64 * 1024 * 1024, expireHours: 0 }),
+      (err: unknown) => err instanceof StoreError && err.code === 'indexCorrupt'
+    )
+    await migStore.close()
   } finally {
     await deactivate()
     setWorkerRuntimeOverrides(null)

@@ -1474,24 +1474,35 @@ export function createShareStore(
             await sweepDirectoryArtifacts(targetDir, normalized)
             return { intents }
           }
-          // Safe recovery if a completely empty V2 index.json was left behind (e.g. from an earlier `orca plugin check` run)
-          const isDirEmptyIfExists = async (subDir: string) => {
-            try {
-              const entries = await fs.readdir(subDir)
-              return entries.length === 0
-            } catch (err) {
-              return (err as NodeJS.ErrnoException).code === 'ENOENT'
-            }
+          // Safe recovery when an uninstall/reinstall cleared Orca's storage.json pointer while leaving a valid V2 archive
+          // in the default directory. Never overwrites data, refuses interrupted migrations and invalid schemas, and skips
+          // orphan artifact sweeping on this first re-link startup.
+          const isValidStoredItem = (item: unknown): item is StoredShare => {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) return false
+            const rec = item as Record<string, unknown>
+            return (
+              typeof rec.id === 'string' &&
+              rec.id.length > 0 &&
+              typeof rec.group === 'string' &&
+              typeof rec.filename === 'string' &&
+              typeof rec.createdAt === 'number' &&
+              Number.isFinite(rec.createdAt)
+            )
           }
-          if (
-            existingIndex.length === 0 &&
-            (await isDirEmptyIfExists(path.join(targetDir, BLOBS_DIRNAME))) &&
-            (await isDirEmptyIfExists(intentsDirPath(targetDir)))
-          ) {
+          let hasMigrationMarker = false
+          try {
+            await fs.stat(migrationPendingPath(targetDir))
+            hasMigrationMarker = true
+          } catch (statErr) {
+            if ((statErr as NodeJS.ErrnoException).code !== 'ENOENT') hasMigrationMarker = true
+          }
+          if (!hasMigrationMarker && existingIndex.every(isValidStoredItem)) {
             const ptr: StoragePointer = { version: 2, dir: targetDir, index: INDEX_FILENAME }
             await orca.storage.set(STORAGE_ITEMS, ptr as unknown as Parameters<typeof orca.storage.set>[1])
-            replaceSnapshot(targetDir, [], policy.expireHours)
-            return { intents: [] }
+            const normalized = existingIndex.map(normalizeLegacyItem)
+            replaceSnapshot(targetDir, normalized, policy.expireHours)
+            orca.log(`Re-linked existing SharePod archive in ${targetDir} (${normalized.length} items)`)
+            return { intents: await readIntentsFromDir(targetDir) }
           }
           throw new StoreError('indexCorrupt', `Existing index.json found in ${targetDir} without Orca pointer`, { dir: targetDir })
         }
